@@ -12,7 +12,7 @@ import { TodoShapeError, renderTodo, shapeTodo } from './todo-format.mjs';
 const REPO_ROOT = path.resolve(import.meta.dirname, '..');
 const STATUS_FILE = 'todo-connector-status.json';
 export const EXPORT_NAME = 'ADE Next 할 일';
-const FOLDER_FORMAT_VERSION = 2;
+const FOLDER_FORMAT_VERSION = 3;
 const TIMEOUT_MS = 20_000;
 const WINDOWS_BUSY = new Set(['EPERM', 'EBUSY', 'EACCES']);
 const QUIET = new Set(['unchanged', 'unconfigured', 'disabled']);
