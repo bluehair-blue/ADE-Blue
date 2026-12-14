@@ -113,7 +113,7 @@ export function createTriad({request,emit=()=>{},getDirector=()=>({}),getPreset=
    send('round_started',{round,agenda,seats:record.seats,unavailable});refreshStatus();
    let result;
    try{
-    result=await request('delegate_tasks',{triad:{id:state.id,round},tasks:ready.map((seat,index)=>({provider:seat.provider,...(seat.model?{model:seat.model}:{}),...(seat.thinkingLevel?{thinkingLevel:seat.thinkingLevel}:{}),attention:seat.attention||'normal',title:`의견 ${round}-${index+1} · ${short(agenda,48)}`,instruction:opinionInstruction({agenda,context:args.context,focus:seat.focus,previous:args.previous,round})}))},signal,
+    result=await request('delegate_tasks',{triad:{id:state.id,round},tasks:ready.map((seat,index)=>({provider:seat.provider,...(seat.model?{model:seat.model}:{}),...(seat.thinkingLevel?{thinkingLevel:seat.thinkingLevel}:{}),attention:seat.attention||'normal',readOnly:true,title:`의견 ${round}-${index+1} · ${short(agenda,48)}`,instruction:opinionInstruction({agenda,context:args.context,focus:seat.focus,previous:args.previous,round})}))},signal,
      // 의견을 모으는 동안의 진행 상황도 Pi에는 도구 결과 모양(content)으로 넘긴다. 값만 넘기면 Pi 터미널 화면이 그리다가 꺼진다.
      onUpdate&&(progress=>onUpdate(output(progress))));
    }catch(error){

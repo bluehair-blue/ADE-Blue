@@ -19,6 +19,7 @@ const PREFIX_WORDS=new Set(['&','.','!','if','else','elseif','do','then','try','
 const OPTIONED_PREFIXES=new Set(['sudo','time','env']);
 const TEMP_VARIABLE=/^(\$env:(temp|tmp)|\$\{env:(temp|tmp)\}|%(temp|tmp)%|\$tmpdir|\$\{tmpdir\})(?=[\\/]|$)/i;
 const REGISTRY=/^(hklm:|hkcu:|registry::)/i;
+const PS_MEMORY_DRIVE=/^(?:(?:microsoft\.powershell\.core\\)?(?:environment|variable|alias|function)::|(?:env|variable|alias|function):)/i;
 const HISTORY='Git 이력 삭제',PUBLISH='외부 반영',FOLDER='폴더 삭제',FILE='파일 삭제',STAGE_ALL='통째 스테이징',SYSTEM='시스템 설정';
 
 export function evaluate(command,{cwd=process.cwd(),isTemp=isTempPath,exists=fs.existsSync}={}){
@@ -291,7 +292,8 @@ function nativePath(text){
 
 const resolveIn=(cwd,text)=>path.isAbsolute(text)?path.resolve(text):cwd?path.resolve(cwd,text):null;
 
-function classify(word,ctx,{dirsSafe,gitRecoverable}){
+function classify(word,ctx,{dirsSafe,gitRecoverable,psMemorySafe}){
+ if(psMemorySafe&&PS_MEMORY_DRIVE.test(word.text))return 'safe';
  const text=nativePath(word.text);
  const parts=text.split(/[\\/]+/);
  const isGlob=part=>!word.literal&&/[*?]/.test(part);
@@ -395,7 +397,8 @@ function remove(args,seg,ctx,hits,name){
  if(targets.some(t=>REGISTRY.test(t.text)))return hit(hits,'handoff',SYSTEM,seg);
  if(!recursive&&(name==='rd'||name==='rmdir'))return;
  // A non-recursive delete can only remove an empty folder, except cmd's del, which empties it.
- const check=checkTargets(targets,seg,ctx,{dirsSafe:!recursive&&name!=='del'&&name!=='erase',gitRecoverable:!recursive});
+ const psMemorySafe=name==='remove-item'||name==='ri'||name==='rm'||name==='del'||name==='erase';
+ const check=checkTargets(targets,seg,ctx,{dirsSafe:!recursive&&name!=='del'&&name!=='erase',gitRecoverable:!recursive,psMemorySafe});
  if(!check.exempt)hit(hits,recursive?'handoff':'rewrite',recursive?FOLDER:FILE,seg,check.unresolved);
 }
 

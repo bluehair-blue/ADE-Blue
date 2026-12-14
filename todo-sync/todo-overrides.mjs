@@ -1,0 +1,983 @@
+// 위젯 수동 완료/복원, 클라우드 요청함(읽기 전용) 반영, 30분 자동 갱신 병합의 단일 진실 소스.
+// 로컬 상태 파일(data/todo-overrides.json)과 priorities.json 트랜잭션은 짧은 파일 락(.todo-state.lock)으로 직렬화한다.
+import { createHash, randomBytes } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { lstat, mkdir, open, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
+import { redact } from '../ADE/src/prompt.mjs';
+import { formatKoreaIsoNow, MAX_SECTION_ACTIONS, VALID_CONFIDENCES, VALID_STATUSES, validateTodoSnapshot } from './validate-todo.mjs';
+
+export const OVERRIDES_FILE = 'todo-overrides.json';
+export const INBOX_FILE = 'ADE Next 요청함.json';
+const STATE_LOCK_FILE = '.todo-state.lock';
+const PUBLISH_LOCK_FILE = '.todo-publish.lock';
+const LOCK_RETRY_MAX_MS = 10_000;
+const STALE_LOCK_MS = 120_000;
+const INBOX_MAX_BYTES = 512 * 1024;
+const MAX_LOCAL_PROCESSED_HISTORY = 200;
+export const MAX_EXPORT_PROCESSED_HISTORY = 50;
+const MAX_PROCESSED_ID_RING = 500;
+const DISMISSED_TTL_MS = 14 * 86_400_000;
+const RESURFACE_GRACE_MS = 5_000;
+const WINDOWS_BUSY = new Set(['EPERM', 'EBUSY', 'EACCES']);
+const waitMs = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+const FIELD_LIMITS = {
+  project: 80,
+  action: 180,
+  reason: 260,
+  evidence: 260,
+  note: 240,
+  id: 120,
+};
+
+export function normalizeMatchText(value) {
+  if (typeof value !== 'string') return '';
+  return value.normalize('NFC').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+export function makeItemKey(section, project, action) {
+  const sec = section === 'agent' ? 'agent' : 'user';
+  return `${sec}::${normalizeMatchText(project)}::${normalizeMatchText(action)}`;
+}
+
+function sanitizeSafeText(raw, limit) {
+  if (typeof raw !== 'string') return null;
+  // 제어 문자와 프롬프트 코드 펜스 탈출용 연속 백틱을 제거한다.
+  let text = raw
+    .normalize('NFC')
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/`{3,}/g, "'")
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!text) return null;
+  text = redact(text).replace(/\s+/g, ' ').trim();
+  if (!text) return null;
+  const chars = [...text];
+  return chars.length > limit ? chars.slice(0, limit - 1).join('').trimEnd() + '…' : text;
+}
+
+function normalizeSection(raw, fallback = null) {
+  if (typeof raw !== 'string') return fallback;
+  const v = raw.normalize('NFC').trim().toLowerCase();
+  if (['user', 'useractions', 'me', '내가 할 일'].includes(v)) return 'user';
+  if (['agent', 'agentactions', 'codex', 'codexactions', '에이전트가 이어갈 일'].includes(v)) return 'agent';
+  return fallback;
+}
+
+function normalizeOp(raw) {
+  if (typeof raw !== 'string') return null;
+  const v = raw.trim().toLowerCase();
+  if (['complete', 'dismiss', 'done', 'hide', 'remove'].includes(v)) return 'complete';
+  if (['add', 'create', 'new'].includes(v)) return 'add';
+  if (['update', 'edit', 'modify', 'patch'].includes(v)) return 'update';
+  return null;
+}
+
+function normalizeStatus(raw, fallback = 'next') {
+  if (typeof raw !== 'string') return fallback;
+  const v = raw.trim().toLowerCase();
+  return VALID_STATUSES.has(v) ? v : fallback;
+}
+
+function normalizeConfidence(raw, fallback = null) {
+  if (typeof raw !== 'string') return fallback;
+  const v = raw.trim().toLowerCase();
+  return VALID_CONFIDENCES.has(v) ? v : fallback;
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
+}
+
+export async function withFileLock(lockPath, fn, { timeoutMs = LOCK_RETRY_MAX_MS } = {}) {
+  await mkdir(path.dirname(lockPath), { recursive: true });
+  const deadline = Date.now() + timeoutMs;
+  const token = `${process.pid}-${randomBytes(6).toString('hex')}`;
+  let acquired = false;
+  let attempt = 0;
+
+  while (!acquired) {
+    try {
+      const handle = await open(lockPath, 'wx');
+      try {
+        await handle.writeFile(JSON.stringify({ pid: process.pid, token, createdAt: Date.now() }), 'utf8');
+      } finally {
+        await handle.close();
+      }
+      acquired = true;
+    } catch (error) {
+      if (error?.code !== 'EEXIST' && !WINDOWS_BUSY.has(error?.code)) throw error;
+      if (error?.code === 'EEXIST') {
+        // 소유 프로세스가 죽었거나 비정상적으로 오래된 락만 원자적 rename으로 회수한다.
+        let stale = false;
+        try {
+          const raw = await readFile(lockPath, 'utf8');
+          const info = JSON.parse(raw);
+          if (info?.pid && !isPidAlive(info.pid)) stale = true;
+          else if (Number.isFinite(info?.createdAt) && Date.now() - info.createdAt > STALE_LOCK_MS) stale = true;
+        } catch {
+          try {
+            const st = await stat(lockPath);
+            if (Date.now() - st.mtimeMs > STALE_LOCK_MS) stale = true;
+          } catch {}
+        }
+        if (stale) {
+          const claimed = `${lockPath}.stale.${token}`;
+          try {
+            await rename(lockPath, claimed);
+            await unlink(claimed).catch(() => {});
+          } catch {}
+          continue;
+        }
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`상태 락 대기 시간 초과: ${path.basename(lockPath)}`);
+      }
+      attempt++;
+      await waitMs(Math.min(200, 20 * attempt));
+    }
+  }
+
+  try {
+    return await fn();
+  } finally {
+    try {
+      const raw = await readFile(lockPath, 'utf8');
+      if (JSON.parse(raw)?.token === token) await unlink(lockPath);
+    } catch {}
+  }
+}
+
+async function readJsonSafe(file) {
+  try {
+    return JSON.parse((await readFile(file, 'utf8')).replace(/^\uFEFF/, ''));
+  } catch {
+    return null;
+  }
+}
+
+async function writeJsonAtomic(file, value) {
+  await mkdir(path.dirname(file), { recursive: true });
+  const temp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+  await writeFile(temp, JSON.stringify(value, null, 2) + '\n', 'utf8');
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await rename(temp, file);
+      return;
+    } catch (error) {
+      if (!WINDOWS_BUSY.has(error?.code) || attempt >= 10) {
+        await rm(temp, { force: true }).catch(() => {});
+        throw error;
+      }
+      await waitMs(25 * (attempt + 1));
+    }
+  }
+}
+
+export function emptyOverrides() {
+  return {
+    schemaVersion: 1,
+    updatedAt: null,
+    dismissed: [],
+    manual: [],
+    edits: [],
+    processedRequests: [],
+    processedRequestIds: [],
+  };
+}
+
+export function normalizeOverrides(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return emptyOverrides();
+  const dismissed = Array.isArray(raw.dismissed) ? raw.dismissed.filter(x => x && typeof x === 'object' && x.key && x.project && x.action) : [];
+  const manual = Array.isArray(raw.manual) ? raw.manual.filter(x => x && typeof x === 'object' && x.id && x.project && x.action) : [];
+  const edits = Array.isArray(raw.edits) ? raw.edits.filter(x => x && typeof x === 'object' && x.originalKey && x.currentKey && x.patch) : [];
+  const processedRequests = Array.isArray(raw.processedRequests)
+    ? raw.processedRequests.filter(x => x && typeof x === 'object' && typeof x.id === 'string' && x.id)
+    : [];
+  const processedRequestIds = Array.isArray(raw.processedRequestIds)
+    ? [...new Set(raw.processedRequestIds.filter(x => typeof x === 'string' && x))]
+    : [...new Set(processedRequests.map(r => r.id))];
+  return {
+    schemaVersion: 1,
+    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : null,
+    dismissed,
+    manual,
+    edits,
+    processedRequests,
+    processedRequestIds,
+  };
+}
+
+export async function readOverrides(dataDir) {
+  const file = path.join(dataDir, OVERRIDES_FILE);
+  return normalizeOverrides(await readJsonSafe(file));
+}
+
+export async function readExportedProcessedRequests(dataDir) {
+  const overrides = await readOverrides(dataDir);
+  return overrides.processedRequests
+    .slice(-MAX_EXPORT_PROCESSED_HISTORY)
+    .map(r => ({
+      id: r.id,
+      op: r.op,
+      status: r.status,
+      appliedAt: r.appliedAt,
+      ...(r.detail ? { detail: r.detail } : {}),
+    }));
+}
+
+function pruneOverrides(overrides, { nowMs = Date.now(), inboxActiveIds = null } = {}) {
+  overrides.dismissed = overrides.dismissed.filter(entry => {
+    const at = Date.parse(entry.dismissedAt);
+    return !Number.isFinite(at) || nowMs - at <= DISMISSED_TTL_MS;
+  });
+  overrides.edits = overrides.edits.filter(entry => {
+    const at = Date.parse(entry.updatedAt);
+    return !Number.isFinite(at) || nowMs - at <= DISMISSED_TTL_MS;
+  });
+  if (overrides.processedRequests.length > MAX_LOCAL_PROCESSED_HISTORY) {
+    overrides.processedRequests = overrides.processedRequests.slice(-MAX_LOCAL_PROCESSED_HISTORY);
+  }
+  // 중복 차단 ID 집합: 현재 요청함에 남아 있는 처리 ID 전체 ∪ 최근 500개 ID를 유지해 재실행 폭주를 막는다.
+  const recentIds = overrides.processedRequestIds.slice(-MAX_PROCESSED_ID_RING);
+  const keepSet = new Set(recentIds);
+  if (inboxActiveIds) {
+    for (const id of overrides.processedRequestIds) {
+      if (inboxActiveIds.has(id)) keepSet.add(id);
+    }
+  }
+  overrides.processedRequestIds = [...keepSet];
+}
+
+function toSnapshotItem(manualEntry) {
+  return {
+    id: manualEntry.id,
+    project: manualEntry.project,
+    action: manualEntry.action,
+    reason: manualEntry.reason ?? null,
+    status: normalizeStatus(manualEntry.status, 'next'),
+    confidence: normalizeConfidence(manualEntry.confidence, null),
+    evidence: manualEntry.evidence ?? 'Claude 요청함',
+    projectPath: null,
+    threadId: null,
+  };
+}
+
+function applyEditPatch(item, currentSection, editEntry) {
+  const patch = editEntry.patch || {};
+  const nextSection = normalizeSection(patch.section, currentSection) ?? currentSection;
+  const next = {
+    ...item,
+    project: patch.project ?? item.project,
+    action: patch.action ?? item.action,
+    status: patch.status ? normalizeStatus(patch.status, item.status ?? 'next') : (item.status ?? 'next'),
+    confidence: patch.confidence !== undefined ? normalizeConfidence(patch.confidence, item.confidence ?? null) : (item.confidence ?? null),
+    reason: patch.reason !== undefined ? patch.reason : (item.reason ?? null),
+    evidence: patch.evidence !== undefined ? patch.evidence : (item.evidence ?? null),
+  };
+  return { item: next, section: nextSection, priority: patch.priority || null };
+}
+
+/**
+ * AI 스냅샷(또는 현재 priorities.json)에 edits → dismissed → manual을 결정적 순서로 병합한다.
+ * sessionLastUserAtMap: Map<threadId, ms> — 실제 사용자 메시지 타임스탬프(파일 mtime 제외).
+ */
+export function applyOverrides(snapshot, overrides, { sessionLastUserAtMap = null, nowMs = Date.now() } = {}) {
+  const norm = normalizeOverrides(overrides);
+  const manualIds = new Set(norm.manual.map(m => m.id).filter(Boolean));
+  const editsByKey = new Map();
+  for (const e of norm.edits) {
+    editsByKey.set(e.originalKey, e);
+    editsByKey.set(e.currentKey, e);
+    if (Array.isArray(e.aliasKeys)) {
+      for (const ak of e.aliasKeys) if (typeof ak === 'string' && ak) editsByKey.set(ak, e);
+    }
+  }
+
+  const dismissedByKey = new Map();
+  for (const d of norm.dismissed) {
+    dismissedByKey.set(d.key, d);
+    if (Array.isArray(d.alsoKeys)) {
+      for (const ak of d.alsoKeys) if (typeof ak === 'string' && ak) dismissedByKey.set(ak, d);
+    }
+  }
+
+  const isHardDismissed = (section, item) => {
+    const key = makeItemKey(section, item.project, item.action);
+    const entry = dismissedByKey.get(key);
+    if (!entry) return false;
+    // 수동 추가 항목이거나 threadId가 없으면 복원/재추가 전까지 확정 숨김.
+    if (entry.origin === 'manual' || !entry.threadId || !sessionLastUserAtMap) return true;
+    const lastUserMs = sessionLastUserAtMap.get(entry.threadId);
+    const dismissedMs = Date.parse(entry.dismissedAt);
+    if (!Number.isFinite(lastUserMs) || !Number.isFinite(dismissedMs)) return true;
+    // 숨김 시각 이후 5초 넘게 지난 새 사용자 메시지가 있으면 하드 차단은 풀고 LLM 프롬프트 판단에 맡긴다.
+    return lastUserMs <= dismissedMs + RESURFACE_GRACE_MS;
+  };
+
+  // 1) edits 적용 (이미 병합돼 있던 manual 사본은 제외하고 아래에서 최신 norm.manual로 다시 합친다)
+  const edited = { user: [], agent: [] };
+  const processRawSection = (list, sec) => {
+    for (const raw of list ?? []) {
+      if (raw?.id && manualIds.has(raw.id)) continue;
+      const origKey = makeItemKey(sec, raw.project, raw.action);
+      const edit = editsByKey.get(origKey);
+      if (edit) {
+        const res = applyEditPatch(raw, sec, edit);
+        if (res.priority === 'top') edited[res.section].unshift(res.item);
+        else edited[res.section].push(res.item);
+      } else {
+        edited[sec].push({ ...raw });
+      }
+    }
+  };
+  processRawSection(snapshot.userActions, 'user');
+  processRawSection(snapshot.codexActions, 'agent');
+
+  // 2) dismissed 필터링
+  const filtered = {
+    user: edited.user.filter(item => !isHardDismissed('user', item)),
+    agent: edited.agent.filter(item => !isHardDismissed('agent', item)),
+  };
+
+  // 3) manual 항목 우선 슬롯 배정 + 중복 제거 + 최대 10개 제한
+  const mergeSection = (sec, aiItems) => {
+    const result = [];
+    const seen = new Set();
+    const pushUnique = item => {
+      if (result.length >= MAX_SECTION_ACTIONS) return;
+      const k = makeItemKey(sec, item.project, item.action);
+      if (seen.has(k)) return;
+      seen.add(k);
+      result.push(item);
+    };
+
+    const manualForSec = norm.manual.filter(m => (m.section === 'agent' ? 'agent' : 'user') === sec);
+    const manualTop = manualForSec.filter(m => m.priority === 'top' || m.status === 'blocked' || m.status === 'decision');
+    const manualRest = manualForSec.filter(m => !(m.priority === 'top' || m.status === 'blocked' || m.status === 'decision'));
+
+    // 수동 항목 슬롯을 먼저 보장(최대 10개)하되 일반 수동 항목은 AI decision/blocked 뒤로 배치 가능.
+    const manualBudget = Math.min(manualForSec.length, MAX_SECTION_ACTIONS);
+    const aiBudget = MAX_SECTION_ACTIONS - manualBudget;
+
+    for (const m of manualTop) pushUnique(toSnapshotItem(m));
+    let aiAdded = 0;
+    for (const item of aiItems) {
+      if (aiAdded >= aiBudget) break;
+      const before = result.length;
+      pushUnique(item);
+      if (result.length > before) aiAdded++;
+    }
+    for (const m of manualRest) pushUnique(toSnapshotItem(m));
+    for (const item of aiItems) pushUnique(item);
+    return result;
+  };
+
+  const merged = {
+    schemaVersion: 1,
+    reviewedAt: snapshot.reviewedAt ?? formatKoreaIsoNow(new Date(nowMs)),
+    sourceSignature: snapshot.sourceSignature ?? null,
+    summary: snapshot.summary ?? null,
+    userActions: mergeSection('user', filtered.user),
+    codexActions: mergeSection('agent', filtered.agent),
+    limitations: Array.isArray(snapshot.limitations) ? snapshot.limitations.slice(0, 10) : [],
+  };
+  return validateTodoSnapshot(merged);
+}
+
+/**
+ * 요청함 target과 일치하는 항목을 찾는다.
+ * project 단독 매칭은 금지하고 ① 정규화 정확 일치, ② 같은 project 내 6자 이상 action 유일 부분 일치만 허용한다.
+ */
+function findMatchingTargets(snapshot, { section = null, project = null, action = null }) {
+  const normProj = normalizeMatchText(project);
+  const normAct = normalizeMatchText(action);
+  if (!normAct) return { status: 'invalid', matches: [] };
+
+  const sections = section ? [section] : ['user', 'agent'];
+  const pool = [];
+  for (const sec of sections) {
+    const list = sec === 'agent' ? (snapshot?.codexActions ?? []) : (snapshot?.userActions ?? []);
+    list.forEach((item, index) => pool.push({ section: sec, item, index }));
+  }
+
+  // 1) 정확 일치 (project가 주어졌으면 project도 일치해야 함)
+  const exact = pool.filter(c => {
+    const actOk = normalizeMatchText(c.item.action) === normAct;
+    const projOk = !normProj || normalizeMatchText(c.item.project) === normProj;
+    return actOk && projOk;
+  });
+  if (exact.length === 1) return { status: 'found', matches: exact };
+  if (exact.length > 1) return { status: 'ambiguous', matches: exact };
+
+  // 2) 차선: 같은 project 내에서 6자 이상 action 부분 일치(유일할 때만)
+  if (normProj && [...normAct].length >= 6) {
+    const partial = pool.filter(c => {
+      if (normalizeMatchText(c.item.project) !== normProj) return false;
+      const candidateAct = normalizeMatchText(c.item.action);
+      return candidateAct.includes(normAct) || normAct.includes(candidateAct);
+    });
+    if (partial.length === 1) return { status: 'found', matches: partial };
+    if (partial.length > 1) return { status: 'ambiguous', matches: partial };
+  }
+
+  return { status: 'not_found', matches: [] };
+}
+
+function recordDismissed(overrides, { section, item, nowIso, source, requestId = null, note = null }) {
+  const sec = section === 'agent' ? 'agent' : 'user';
+  const key = makeItemKey(sec, item.project, item.action);
+  const manualIdx = overrides.manual.findIndex(m => makeItemKey(m.section, m.project, m.action) === key);
+  const origin = manualIdx >= 0 ? 'manual' : 'ai';
+  let savedManual = null;
+  if (manualIdx >= 0) {
+    savedManual = overrides.manual[manualIdx];
+    overrides.manual.splice(manualIdx, 1);
+  }
+  // 동일 키에 걸린 기존 edit을 정리하면서 원제목(originalKey)·중간 키(aliasKeys)를 dismissed에 승계해 재등장을 막는다.
+  const inheritedKeys = new Set();
+  overrides.edits = overrides.edits.filter(e => {
+    const matchesEdit = e.currentKey === key || e.originalKey === key || (Array.isArray(e.aliasKeys) && e.aliasKeys.includes(key));
+    if (!matchesEdit) return true;
+    if (e.originalKey && e.originalKey !== key) inheritedKeys.add(e.originalKey);
+    if (e.currentKey && e.currentKey !== key) inheritedKeys.add(e.currentKey);
+    if (Array.isArray(e.aliasKeys)) for (const ak of e.aliasKeys) if (ak && ak !== key) inheritedKeys.add(ak);
+    return false;
+  });
+
+  overrides.dismissed = overrides.dismissed.filter(d => d.key !== key);
+  overrides.dismissed.unshift({
+    key,
+    ...(inheritedKeys.size > 0 ? { alsoKeys: [...inheritedKeys] } : {}),
+    section: sec,
+    origin,
+    project: item.project,
+    action: item.action,
+    threadId: item.threadId ?? null,
+    projectPath: item.projectPath ?? null,
+    dismissedAt: nowIso,
+    source,
+    requestId,
+    note,
+    snapshotItem: {
+      id: item.id ?? null,
+      project: item.project,
+      action: item.action,
+      reason: item.reason ?? null,
+      status: normalizeStatus(item.status, 'next'),
+      confidence: normalizeConfidence(item.confidence, null),
+      evidence: item.evidence ?? null,
+      projectPath: origin === 'manual' ? null : (item.projectPath ?? null),
+      threadId: origin === 'manual' ? null : (item.threadId ?? null),
+    },
+    ...(savedManual ? { manualRecord: savedManual } : {}),
+  });
+}
+
+function ensureSkeletonSnapshot(existing, nowIso) {
+  if (existing && typeof existing === 'object' && Array.isArray(existing.userActions)) return existing;
+  return {
+    schemaVersion: 1,
+    reviewedAt: nowIso,
+    sourceSignature: null,
+    summary: null,
+    userActions: [],
+    codexActions: [],
+    limitations: [],
+  };
+}
+
+/**
+ * 위젯에서 카드 1건을 즉시 완료 처리(숨김)한다.
+ */
+export async function dismissTodoItem({ dataDir, sourcePath, section, project, action, threadId = null, now = Date.now }) {
+  const lockPath = path.join(dataDir, STATE_LOCK_FILE);
+  return withFileLock(lockPath, async () => {
+    const nowMs = now();
+    const nowIso = formatKoreaIsoNow(new Date(nowMs));
+    const overrides = await readOverrides(dataDir);
+    const snapshot = await readJsonSafe(sourcePath);
+    if (!snapshot || !Array.isArray(snapshot.userActions)) {
+      return { status: 'no_source', reason: '할 일 파일을 읽을 수 없습니다.' };
+    }
+    const sec = normalizeSection(section, 'user');
+    const list = sec === 'agent' ? (snapshot.codexActions ?? []) : snapshot.userActions;
+    const key = makeItemKey(sec, project, action);
+    const matched = list.find(item => makeItemKey(sec, item.project, item.action) === key) ?? {
+      project: sanitizeSafeText(project, FIELD_LIMITS.project),
+      action: sanitizeSafeText(action, FIELD_LIMITS.action),
+      threadId: typeof threadId === 'string' && threadId.trim() ? threadId.trim() : null,
+      status: 'next',
+    };
+    if (!matched.project || !matched.action) {
+      return { status: 'invalid', reason: '완료 처리할 항목 정보가 비어 있습니다.' };
+    }
+
+    recordDismissed(overrides, { section: sec, item: matched, nowIso, source: 'widget' });
+    overrides.updatedAt = nowIso;
+    pruneOverrides(overrides, { nowMs });
+
+    const nextSnapshot = applyOverrides(snapshot, overrides, { nowMs });
+    await writeJsonAtomic(path.join(dataDir, OVERRIDES_FILE), overrides);
+    await writeJsonAtomic(sourcePath, nextSnapshot);
+    return { status: 'dismissed', key, remainingUser: nextSnapshot.userActions.length, remainingAgent: nextSnapshot.codexActions.length };
+  });
+}
+
+/**
+ * 숨긴 할 일 1건 또는 전체를 복원한다. 구역이 10개로 가득 찬 항목은 dismissed에서 빼지 않고 보존한다.
+ */
+export async function restoreTodoItems({ dataDir, sourcePath, key = null, all = false, now = Date.now }) {
+  const lockPath = path.join(dataDir, STATE_LOCK_FILE);
+  return withFileLock(lockPath, async () => {
+    const nowMs = now();
+    const nowIso = formatKoreaIsoNow(new Date(nowMs));
+    const overrides = await readOverrides(dataDir);
+    const snapshot = ensureSkeletonSnapshot(await readJsonSafe(sourcePath), nowIso);
+
+    const targets = all
+      ? [...overrides.dismissed]
+      : overrides.dismissed.filter(d => d.key === key);
+    if (!targets.length) {
+      return { status: 'not_found', restoredCount: 0, skippedFullCount: 0 };
+    }
+
+    const userList = [...(snapshot.userActions ?? [])];
+    const agentList = [...(snapshot.codexActions ?? [])];
+    const restoredKeys = new Set();
+    let skippedFullCount = 0;
+
+    for (const entry of targets) {
+      const sec = entry.section === 'agent' ? 'agent' : 'user';
+      const targetList = sec === 'agent' ? agentList : userList;
+      const alreadyExists = targetList.some(item => makeItemKey(sec, item.project, item.action) === entry.key);
+      if (!alreadyExists && targetList.length >= MAX_SECTION_ACTIONS) {
+        skippedFullCount++;
+        continue;
+      }
+      if (!alreadyExists) {
+        const restoredItem = entry.snapshotItem ? { ...entry.snapshotItem } : {
+          id: `${sec}-restored-${createHash('sha1').update(entry.key).digest('hex').slice(0, 8)}`,
+          project: entry.project,
+          action: entry.action,
+          reason: null,
+          status: 'next',
+          confidence: null,
+          evidence: null,
+          projectPath: entry.projectPath ?? null,
+          threadId: entry.threadId ?? null,
+        };
+        if (entry.origin === 'manual') {
+          const manualRec = entry.manualRecord ?? {
+            id: restoredItem.id || `manual-${createHash('sha1').update(entry.key).digest('hex').slice(0, 8)}`,
+            section: sec,
+            project: entry.project,
+            action: entry.action,
+            reason: restoredItem.reason ?? null,
+            status: normalizeStatus(restoredItem.status, 'next'),
+            confidence: normalizeConfidence(restoredItem.confidence, null),
+            evidence: restoredItem.evidence ?? 'Claude 요청함',
+            createdAt: nowIso,
+            updatedAt: nowIso,
+            source: 'restore',
+          };
+          if (!overrides.manual.some(m => makeItemKey(m.section, m.project, m.action) === entry.key)) {
+            overrides.manual.push(manualRec);
+          }
+          restoredItem.projectPath = null;
+          restoredItem.threadId = null;
+        }
+        targetList.unshift(restoredItem);
+      }
+      restoredKeys.add(entry.key);
+    }
+
+    if (restoredKeys.size === 0) {
+      return {
+        status: 'full',
+        restoredCount: 0,
+        skippedFullCount,
+        reason: `구역이 최대 ${MAX_SECTION_ACTIONS}개로 가득 차 복원할 수 없습니다.`,
+      };
+    }
+
+    overrides.dismissed = overrides.dismissed.filter(d => !restoredKeys.has(d.key));
+    overrides.updatedAt = nowIso;
+    pruneOverrides(overrides, { nowMs });
+
+    const updated = validateTodoSnapshot({
+      ...snapshot,
+      userActions: userList.slice(0, MAX_SECTION_ACTIONS),
+      codexActions: agentList.slice(0, MAX_SECTION_ACTIONS),
+    });
+    await writeJsonAtomic(path.join(dataDir, OVERRIDES_FILE), overrides);
+    await writeJsonAtomic(sourcePath, updated);
+    return {
+      status: skippedFullCount > 0 ? 'partial' : 'restored',
+      restoredCount: restoredKeys.size,
+      skippedFullCount,
+    };
+  });
+}
+
+function parseRequestItem(rawItem, { requireProjectAndAction = true } = {}) {
+  if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
+    return { error: '요청 항목 형식이 올바르지 않습니다.' };
+  }
+  const project = sanitizeSafeText(rawItem.project, FIELD_LIMITS.project);
+  const action = sanitizeSafeText(rawItem.action, FIELD_LIMITS.action);
+  if (requireProjectAndAction && (!project || !action)) {
+    return { error: '프로젝트명과 할 일 내용이 모두 필요합니다.' };
+  }
+  if (rawItem.status !== undefined && rawItem.status !== null) {
+    if (typeof rawItem.status !== 'string' || !VALID_STATUSES.has(rawItem.status.trim().toLowerCase())) {
+      return { error: '허용되지 않은 상태 값입니다.' };
+    }
+  }
+  if (rawItem.confidence !== undefined && rawItem.confidence !== null) {
+    if (typeof rawItem.confidence !== 'string' || !VALID_CONFIDENCES.has(rawItem.confidence.trim().toLowerCase())) {
+      return { error: '허용되지 않은 신뢰도 값입니다.' };
+    }
+  }
+  return {
+    value: {
+      ...(project ? { project } : {}),
+      ...(action ? { action } : {}),
+      ...(rawItem.status !== undefined && rawItem.status !== null ? { status: normalizeStatus(rawItem.status) } : {}),
+      ...(rawItem.confidence !== undefined && rawItem.confidence !== null ? { confidence: normalizeConfidence(rawItem.confidence) } : {}),
+      ...(rawItem.reason !== undefined ? { reason: sanitizeSafeText(rawItem.reason, FIELD_LIMITS.reason) } : {}),
+      ...(rawItem.evidence !== undefined ? { evidence: sanitizeSafeText(rawItem.evidence, FIELD_LIMITS.evidence) } : {}),
+      ...(rawItem.priority === 'top' ? { priority: 'top' } : {}),
+    },
+  };
+}
+
+/**
+ * Google Drive 동기화 폴더의 `ADE Next 요청함.json`을 읽기 전용으로 읽어 미처리 요청만 1회 반영한다.
+ * 일시적 잠금·0바이트·부분 동기화 오류는 영구 실패로 삼키지 않고 transient로 반환해 다음 주기에 재시도한다.
+ */
+export async function ingestInbox({ cloudFolder, dataDir, sourcePath, now = Date.now }) {
+  if (!cloudFolder || !sourcePath) return { status: 'unconfigured', processed: 0 };
+  const inboxPath = path.join(cloudFolder, INBOX_FILE);
+
+  let st;
+  try {
+    st = await lstat(inboxPath);
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { status: 'no_inbox', processed: 0 };
+    if (WINDOWS_BUSY.has(error?.code)) return { status: 'transient', processed: 0, reason: '요청함 파일 접근 대기 중' };
+    return { status: 'error', processed: 0, reason: '요청함 상태를 확인할 수 없습니다.' };
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    return { status: 'invalid_inbox', processed: 0, reason: '요청함이 일반 파일이 아닙니다.' };
+  }
+  if (st.size === 0) {
+    return { status: 'transient', processed: 0, reason: '요청함 동기화 진행 중(빈 파일)' };
+  }
+  if (st.size > INBOX_MAX_BYTES) {
+    return { status: 'invalid_inbox', processed: 0, reason: '요청함 파일 크기가 상한을 초과했습니다.' };
+  }
+
+  let rawText;
+  try {
+    rawText = await readFile(inboxPath, 'utf8');
+  } catch (error) {
+    if (WINDOWS_BUSY.has(error?.code)) return { status: 'transient', processed: 0, reason: '요청함 파일 읽기 대기 중' };
+    return { status: 'error', processed: 0, reason: '요청함 파일을 읽을 수 없습니다.' };
+  }
+
+  let doc;
+  try {
+    doc = JSON.parse(rawText.replace(/^\uFEFF/, ''));
+  } catch {
+    return { status: 'transient', processed: 0, reason: '요청함 JSON 구문 확인 대기 중' };
+  }
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc) || doc.schemaVersion !== 1 || !Array.isArray(doc.requests)) {
+    return { status: 'invalid_inbox', processed: 0, reason: '요청함 스키마 형식이 올바르지 않습니다.' };
+  }
+  if (doc.requests.length === 0) {
+    return { status: 'empty', processed: 0 };
+  }
+
+  const lockPath = path.join(dataDir, STATE_LOCK_FILE);
+  return withFileLock(lockPath, async () => {
+    const nowMs = now();
+    const nowIso = formatKoreaIsoNow(new Date(nowMs));
+    const overrides = await readOverrides(dataDir);
+    const processedSet = new Set(overrides.processedRequestIds);
+    const inboxActiveIds = new Set();
+    for (const r of doc.requests) {
+      const id = sanitizeSafeText(r?.id, FIELD_LIMITS.id);
+      if (id) inboxActiveIds.add(id);
+    }
+
+    const pending = [];
+    for (const req of doc.requests) {
+      const id = sanitizeSafeText(req?.id, FIELD_LIMITS.id);
+      if (!id) continue;
+      if (processedSet.has(id)) continue;
+      processedSet.add(id);
+      pending.push({ raw: req, id });
+    }
+    if (pending.length === 0) {
+      return { status: 'unchanged', processed: 0 };
+    }
+
+    let snapshot = ensureSkeletonSnapshot(await readJsonSafe(sourcePath), nowIso);
+    let snapshotDirty = false;
+    const results = [];
+
+    for (const { raw, id } of pending) {
+      const op = normalizeOp(raw.op ?? raw.actionType ?? raw.type);
+      const section = normalizeSection(raw.section, null);
+      const note = sanitizeSafeText(raw.note, FIELD_LIMITS.note);
+      let outcome;
+
+      if (!op) {
+        outcome = { id, op: 'unknown', status: 'invalid', appliedAt: nowIso, detail: '지원하지 않는 요청 종류입니다.' };
+      } else if (op === 'complete') {
+        const targetProj = sanitizeSafeText(raw.target?.project ?? raw.project, FIELD_LIMITS.project);
+        const targetAct = sanitizeSafeText(raw.target?.action ?? raw.action, FIELD_LIMITS.action);
+        const found = findMatchingTargets(snapshot, { section, project: targetProj, action: targetAct });
+        if (found.status === 'found') {
+          const hit = found.matches[0];
+          recordDismissed(overrides, { section: hit.section, item: hit.item, nowIso, source: 'inbox', requestId: id, note });
+          snapshot = applyOverrides(snapshot, overrides, { nowMs });
+          snapshotDirty = true;
+          outcome = { id, op, status: 'applied', appliedAt: nowIso, detail: '할 일을 완료 처리했습니다.' };
+        } else if (found.status === 'ambiguous') {
+          outcome = { id, op, status: 'ambiguous', appliedAt: nowIso, detail: '일치하는 할 일이 여러 건 있어 대상을 특정하지 못했습니다.' };
+        } else if (found.status === 'invalid') {
+          outcome = { id, op, status: 'invalid', appliedAt: nowIso, detail: '완료할 대상 할 일 제목이 비어 있습니다.' };
+        } else {
+          outcome = { id, op, status: 'not_found', appliedAt: nowIso, detail: '현재 목록에서 일치하는 할 일을 찾지 못했습니다.' };
+        }
+      } else if (op === 'add') {
+        const parsed = parseRequestItem(raw.item ?? raw, { requireProjectAndAction: true });
+        if (parsed.error) {
+          outcome = { id, op, status: 'invalid', appliedAt: nowIso, detail: parsed.error };
+        } else {
+          const sec = section ?? 'user';
+          const item = parsed.value;
+          const key = makeItemKey(sec, item.project, item.action);
+          const currentManual = overrides.manual.filter(m => (m.section === 'agent' ? 'agent' : 'user') === sec);
+          const alreadyManual = overrides.manual.some(m => makeItemKey(m.section, m.project, m.action) === key);
+          const alreadyInSnapshot = (sec === 'agent' ? snapshot.codexActions : snapshot.userActions)
+            .some(x => makeItemKey(sec, x.project, x.action) === key);
+          if (alreadyManual || alreadyInSnapshot) {
+            outcome = { id, op, status: 'applied', appliedAt: nowIso, detail: '동일한 할 일이 이미 목록에 있습니다.' };
+          } else if (currentManual.length >= MAX_SECTION_ACTIONS) {
+            outcome = { id, op, status: 'invalid', appliedAt: nowIso, detail: `수동 할 일은 구역당 최대 ${MAX_SECTION_ACTIONS}개까지 추가할 수 있습니다.` };
+          } else {
+            // 이전에 숨겼던 항목을 명시적으로 다시 추가하면 숨김 해제
+            overrides.dismissed = overrides.dismissed.filter(d => d.key !== key);
+            overrides.manual.push({
+              id: `manual-${createHash('sha1').update(`${id}:${key}`).digest('hex').slice(0, 10)}`,
+              section: sec,
+              project: item.project,
+              action: item.action,
+              reason: item.reason ?? note ?? null,
+              status: item.status ?? 'next',
+              confidence: item.confidence ?? 'high',
+              evidence: item.evidence ?? 'Claude 요청함',
+              priority: item.priority ?? null,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+              source: 'inbox',
+              requestId: id,
+            });
+            snapshot = applyOverrides(snapshot, overrides, { nowMs });
+            snapshotDirty = true;
+            outcome = { id, op, status: 'applied', appliedAt: nowIso, detail: '새 할 일을 추가했습니다.' };
+          }
+        }
+      } else if (op === 'update') {
+        const targetProj = sanitizeSafeText(raw.target?.project, FIELD_LIMITS.project);
+        const targetAct = sanitizeSafeText(raw.target?.action, FIELD_LIMITS.action);
+        const patchSource = raw.patch ?? raw.item;
+        const parsed = parseRequestItem(patchSource, { requireProjectAndAction: false });
+        if (parsed.error) {
+          outcome = { id, op, status: 'invalid', appliedAt: nowIso, detail: parsed.error };
+        } else {
+          const nextSection = normalizeSection(patchSource?.section, null);
+          const patch = { ...parsed.value, ...(nextSection ? { section: nextSection } : {}) };
+          if (Object.keys(patch).length === 0) {
+            outcome = { id, op, status: 'invalid', appliedAt: nowIso, detail: '수정할 필드가 비어 있습니다.' };
+          } else {
+            const found = findMatchingTargets(snapshot, { section, project: targetProj, action: targetAct });
+            if (found.status === 'found') {
+              const hit = found.matches[0];
+              const hitKey = makeItemKey(hit.section, hit.item.project, hit.item.action);
+              const manualIdx = overrides.manual.findIndex(m => (hit.item.id && m.id === hit.item.id) || makeItemKey(m.section, m.project, m.action) === hitKey);
+              if (manualIdx >= 0) {
+                const cur = overrides.manual[manualIdx];
+                overrides.manual[manualIdx] = {
+                  ...cur,
+                  section: patch.section ?? cur.section,
+                  project: patch.project ?? cur.project,
+                  action: patch.action ?? cur.action,
+                  status: patch.status ?? cur.status,
+                  confidence: patch.confidence !== undefined ? patch.confidence : (cur.confidence ?? 'high'),
+                  reason: patch.reason !== undefined ? patch.reason : cur.reason,
+                  evidence: patch.evidence !== undefined ? patch.evidence : cur.evidence,
+                  priority: patch.priority ?? cur.priority ?? null,
+                  updatedAt: nowIso,
+                  requestId: id,
+                };
+              } else {
+                const existingEdit = overrides.edits.find(e => e.currentKey === hitKey || e.originalKey === hitKey || (Array.isArray(e.aliasKeys) && e.aliasKeys.includes(hitKey)));
+                const newSec = patch.section ?? hit.section;
+                const newProj = patch.project ?? hit.item.project;
+                const newAct = patch.action ?? hit.item.action;
+                const newKey = makeItemKey(newSec, newProj, newAct);
+                if (existingEdit) {
+                  const aliases = new Set(Array.isArray(existingEdit.aliasKeys) ? existingEdit.aliasKeys : []);
+                  aliases.add(existingEdit.currentKey);
+                  aliases.add(hitKey);
+                  aliases.delete(existingEdit.originalKey);
+                  aliases.delete(newKey);
+                  existingEdit.aliasKeys = [...aliases];
+                  existingEdit.currentKey = newKey;
+                  existingEdit.patch = { ...existingEdit.patch, ...patch };
+                  existingEdit.updatedAt = nowIso;
+                  existingEdit.requestId = id;
+                } else {
+                  overrides.edits.push({
+                    section: hit.section,
+                    originalKey: hitKey,
+                    currentKey: newKey,
+                    aliasKeys: [],
+                    patch,
+                    updatedAt: nowIso,
+                    requestId: id,
+                  });
+                }
+              }
+              snapshot = applyOverrides(snapshot, overrides, { nowMs });
+              snapshotDirty = true;
+              outcome = { id, op, status: 'applied', appliedAt: nowIso, detail: '할 일을 수정했습니다.' };
+            } else if (found.status === 'ambiguous') {
+              outcome = { id, op, status: 'ambiguous', appliedAt: nowIso, detail: '일치하는 할 일이 여러 건 있어 대상을 특정하지 못했습니다.' };
+            } else if (found.status === 'invalid') {
+              outcome = { id, op, status: 'invalid', appliedAt: nowIso, detail: '수정할 대상 할 일 제목이 비어 있습니다.' };
+            } else {
+              outcome = { id, op, status: 'not_found', appliedAt: nowIso, detail: '현재 목록에서 일치하는 할 일을 찾지 못했습니다.' };
+            }
+          }
+        }
+      }
+
+      processedSet.add(id);
+      overrides.processedRequestIds.push(id);
+      overrides.processedRequests.push(outcome);
+      results.push(outcome);
+    }
+
+    overrides.updatedAt = nowIso;
+    pruneOverrides(overrides, { nowMs, inboxActiveIds });
+    await writeJsonAtomic(path.join(dataDir, OVERRIDES_FILE), overrides);
+    if (snapshotDirty) {
+      await writeJsonAtomic(sourcePath, snapshot);
+    }
+    return { status: 'processed', processed: results.length, snapshotUpdated: snapshotDirty, results };
+  });
+}
+
+/**
+ * 로컬 상태 락 밖에서 클라우드 내보내기(publishTodo)를 직렬 실행한다.
+ */
+export async function runPublishSerialized({ dataDir, sourcePath, cloudFolder, settingsPath, force = false }) {
+  const { publishTodo } = await import('../todo-connector/publish-todo.mjs');
+  const lockPath = path.join(dataDir, PUBLISH_LOCK_FILE);
+  return withFileLock(lockPath, async () => {
+    const processedRequests = await readExportedProcessedRequests(dataDir);
+    return publishTodo({ sourcePath, dataDir, cloudFolder, settingsPath, force, processedRequests });
+  }, { timeoutMs: 25_000 });
+}
+
+async function runCli() {
+  const cmd = process.argv[2];
+  const { values } = parseArgs({
+    args: process.argv.slice(3),
+    options: {
+      'data-dir': { type: 'string' },
+      'todo-path': { type: 'string' },
+      'cloud-folder': { type: 'string' },
+      'settings-dir': { type: 'string' },
+      section: { type: 'string' },
+      project: { type: 'string' },
+      action: { type: 'string' },
+      'thread-id': { type: 'string' },
+      key: { type: 'string' },
+      all: { type: 'boolean', default: false },
+      force: { type: 'boolean', default: false },
+      'no-publish': { type: 'boolean', default: false },
+    },
+    strict: true,
+  });
+
+  if (values['settings-dir']) process.env.ADE_SETTINGS_DIR = values['settings-dir'];
+  const repoRoot = path.resolve(import.meta.dirname, '..');
+  const { loadRefreshSettings } = await import('./refresh-todo.mjs');
+  const { connectorSettingsPath } = await import('../todo-connector/publish-todo.mjs');
+  const cfg = await loadRefreshSettings(repoRoot);
+  const dataDir = values['data-dir'] ? path.resolve(values['data-dir']) : cfg.dataDir;
+  const sourcePath = values['todo-path'] ? path.resolve(values['todo-path']) : cfg.outputPath;
+  const noPublish = Boolean(values['no-publish']);
+  const cloudFolder = noPublish
+    ? null
+    : (values['cloud-folder'] !== undefined
+        ? (values['cloud-folder'] ? path.resolve(values['cloud-folder']) : null)
+        : cfg.cloudFolder);
+  const settingsPath = connectorSettingsPath(repoRoot);
+  const canPublish = !noPublish && Boolean(cloudFolder || existsSync(settingsPath));
+
+  let result;
+  if (cmd === 'dismiss') {
+    result = await dismissTodoItem({
+      dataDir,
+      sourcePath,
+      section: values.section,
+      project: values.project,
+      action: values.action,
+      threadId: values['thread-id'] || null,
+    });
+    if (result.status === 'dismissed' && canPublish) {
+      result.cloudExport = await runPublishSerialized({ dataDir, sourcePath, cloudFolder, settingsPath }).catch(e => ({ status: 'error', reason: e?.message || String(e) }));
+    }
+  } else if (cmd === 'restore') {
+    result = await restoreTodoItems({ dataDir, sourcePath, key: values.key || null, all: Boolean(values.all) });
+    if (['restored', 'partial'].includes(result.status) && canPublish) {
+      result.cloudExport = await runPublishSerialized({ dataDir, sourcePath, cloudFolder, settingsPath }).catch(e => ({ status: 'error', reason: e?.message || String(e) }));
+    }
+  } else if (cmd === 'sync') {
+    const inbox = noPublish ? { status: 'isolated', processed: 0 } : await ingestInbox({ cloudFolder, dataDir, sourcePath });
+    const cloudExport = canPublish
+      ? await runPublishSerialized({ dataDir, sourcePath, cloudFolder, settingsPath, force: Boolean(values.force) }).catch(e => ({ status: 'error', reason: e?.message || String(e) }))
+      : { folder: { status: 'unconfigured' }, worker: { status: 'unconfigured' } };
+    result = { status: 'ok', inbox, cloudExport };
+  } else if (cmd === 'list-dismissed') {
+    const overrides = await readOverrides(dataDir);
+    result = { dismissed: overrides.dismissed.slice(0, 20) };
+  } else {
+    throw new Error(`알 수 없는 명령입니다: ${cmd || '(없음)'}`);
+  }
+
+  process.stdout.write(JSON.stringify(result, null, 2) + '\n');
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  runCli().catch(error => {
+    process.stderr.write(`할 일 상태 처리 실패: ${error?.message || error}\n`);
+    process.exitCode = 1;
+  });
+}

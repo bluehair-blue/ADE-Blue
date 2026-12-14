@@ -350,3 +350,58 @@ test('interrupting the director in the Pi console stops the tasks of that instru
   assert.equal(store.state.tasks.find(task => task.ownerId === other.id).status, 'running', 'another console keeps working');
   workers.finish(otherRun, 'done'); await unrelated;
 });
+
+test('readOnly isolates workers at allocation time, enforces readOnly on triad opinions, and rejects mismatched workerId', async t => {
+  const { team, workers, store } = setup(t), main = await team.main('p1');
+  // 잘못된 readOnly 타입은 워커 생성 전에 422로 거절한다.
+  await assert.rejects(team.request(main.id, 'delegate_tasks', { tasks: [{ provider: 'claude', instruction: 'Review', readOnly: 'yes' }] }), { status: 422, message: /readOnly/ });
+  assert.equal(store.state.workers.filter(w => w.role !== 'main').length, 0);
+
+  // 읽기 전용 작업은 readOnly: true 워커를 만들고, 이어지는 일반 작업은 그 워커를 재사용하지 않는다.
+  const roRun = team.request(main.id, 'delegate_tasks', { tasks: [{ provider: 'claude', instruction: 'Audit code', readOnly: true }] });
+  await until(() => workers.runs.length === 1);
+  const roWorker = workers.get(workers.runs[0].id);
+  assert.equal(roWorker.readOnly, true);
+  assert.match(roWorker.name, /읽기 전용/);
+  workers.finish(workers.runs[0], 'audit ok');
+  const roResult = await roRun;
+  assert.equal(roResult.tasks[0].readOnly, true);
+
+  // 명시적 workerId에서 readOnly를 생략하면 해당 워커의 읽기 전용 설정을 그대로 이어받는다.
+  const followUp = team.request(main.id, 'delegate_tasks', { tasks: [{ provider: 'claude', instruction: 'Follow-up question', workerId: roWorker.id }] });
+  await until(() => workers.runs.length === 2);
+  assert.equal(workers.runs[1].id, roWorker.id);
+  workers.finish(workers.runs[1], 'follow-up ok');
+  assert.equal((await followUp).tasks[0].readOnly, true);
+
+  // 명시적 workerId로 readOnly: false를 보내 읽기 전용 워커에 쓰기 작업을 섞으려 하면 422 거절한다.
+  await assert.rejects(team.request(main.id, 'delegate_tasks', { tasks: [{ provider: 'claude', instruction: 'Edit file', workerId: roWorker.id, readOnly: false }] }), { status: 422, message: /읽기 전용 설정/ });
+
+  const rwRun = team.request(main.id, 'delegate_tasks', { tasks: [{ provider: 'claude', instruction: 'Edit file' }] });
+  await until(() => workers.runs.length === 3);
+  const rwWorker = workers.get(workers.runs[2].id);
+  assert.notEqual(rwWorker.id, roWorker.id);
+  assert.equal(Boolean(rwWorker.readOnly), false);
+  workers.finish(workers.runs[2], 'edit ok');
+  await rwRun;
+
+  // 쓰기 가능 워커에 readOnly: true로 workerId를 고정하면 422 거절한다.
+  await assert.rejects(team.request(main.id, 'delegate_tasks', { tasks: [{ provider: 'claude', instruction: 'Review', workerId: rwWorker.id, readOnly: true }] }), { status: 422, message: /읽기 전용 설정/ });
+  // 쓰기 가능 워커에 triad 의견을 고정해도 422 거절한다.
+  await assert.rejects(team.request(main.id, 'delegate_tasks', { triad: { id: 'bad-triad', round: 1 }, tasks: [{ provider: 'claude', instruction: 'Opinion', workerId: rwWorker.id }] }), { status: 422, message: /읽기 전용 설정/ });
+
+  // 두 번째 readOnly: true 작업은 유휴 readOnly 워커를 재사용한다.
+  const roAgain = team.request(main.id, 'delegate_tasks', { tasks: [{ provider: 'claude', instruction: 'Second audit', readOnly: true }] });
+  await until(() => workers.runs.length === 4);
+  assert.equal(workers.runs[3].id, roWorker.id);
+  workers.finish(workers.runs[3], 'audit 2 ok');
+  await roAgain;
+
+  // triad 의견 작업은 호출자가 readOnly를 빼거나 false로 보내도 강제로 readOnly: true 워커에 배정한다.
+  const triadRun = team.request(main.id, 'delegate_tasks', { triad: { id: 'ro-triad', round: 1 }, tasks: [{ provider: 'claude', instruction: 'Opinion', readOnly: false }] });
+  await until(() => workers.runs.length === 5);
+  assert.equal(workers.runs[4].id, roWorker.id);
+  workers.finish(workers.runs[4], 'opinion ok');
+  const triadResult = await triadRun;
+  assert.equal(triadResult.tasks[0].readOnly, true);
+});

@@ -134,7 +134,7 @@ sealed record AdeIntegration(string AppRoot, string MonitorUrl, string Launcher,
             Check(fromEnv.RuntimeDir==Path.Combine(fixture,"env-rt")&&fromEnv.Port==52000,"Environment did not come before settings.json");
             env.Remove("ADE_RUNTIME_DIR");env.Remove("ADE_PORT");
             foreach(var bad in new object[]{new{port="80a"},new{port="47950\n"},new{port=70000},new{widget=new{font=5}},new{widget="Segoe UI"},new{widget=new{monitor=0}},new{widget=new{monitor="0"}},new{widget=new{monitor=true}},
-                new{widget=new{todo="x.json"}},new{widget=new{todo=new{source=5}}},new{widget=new{usage=new{id="claude"}}},new{widget=new{usage=new[]{"claude"}}},
+                new{widget=new{todo="x.json"}},new{widget=new{todo=new{source=5}}},new{widget=new{todo=new{cloudFolder=5}}},new{widget=new{usage=new{id="claude"}}},new{widget=new{usage=new[]{"claude"}}},
                 new{widget=new{usage=new[]{new{id="Claude",label="C"}}}},new{widget=new{usage=new[]{new{id="../x",label="C"}}}},new{widget=new{usage=new[]{new{id="-x",label="C"}}}},new{widget=new{usage=new[]{new{id="claude",label=""}}}},
                 new{widget=new{usage=new[]{new{id="claude",label="C",link="file:///C:/x"}}}},new{widget=new{usage=new[]{new{id="claude",label="C"},new{id="claude",label="D"}}}}}){
                 Settings(bad);var refused=false;try{WidgetSettings.Read(fixture,env);}catch(InvalidDataException){refused=true;}Check(refused,"Invalid setting accepted: "+JsonSerializer.Serialize(bad));
@@ -143,14 +143,17 @@ sealed record AdeIntegration(string AppRoot, string MonitorUrl, string Launcher,
                 Settings(new{widget=new{monitor=value}});Check(WidgetSettings.Read(fixture,env).Monitor==expected,"widget.monitor "+value+" read as "+WidgetSettings.Read(fixture,env).Monitor);
             }
             // 할 일 출처는 다른 경로처럼 푼다. 빈 출처와 빈 사용량 목록은 기본값(없음)과 같다.
-            Settings(new{widget=new{todo=new{source=""},usage=Array.Empty<object>()}});var empty=WidgetSettings.Read(fixture,env);
-            Check(empty.TodoSource is null&&empty.Usage is null,"Empty todo source or usage list was not treated as absent");
-            Settings(new{widget=new{todo=new{source="settings/할 일.json"},usage=new object[]{new{id="claude",label="Claude",link="https://claude.ai/settings/usage"},new{id="local-1",label="로컬"}}}});
+            Settings(new{widget=new{todo=new{source="",cloudFolder=""},usage=Array.Empty<object>()}});var empty=WidgetSettings.Read(fixture,env);
+            Check(empty.TodoSource is null&&empty.TodoCloudFolder is null&&empty.Usage is null,"Empty todo source/cloudFolder or usage list was not treated as absent");
+            Settings(new{widget=new{todo=new{source="settings/할 일.json",cloudFolder="%FIXTURE_LIB%\\drive"},usage=new object[]{new{id="claude",label="Claude",link="https://claude.ai/settings/usage"},new{id="local-1",label="로컬"}}}});
             var sources=WidgetSettings.Read(fixture,env);
             Check(sources.TodoSource==Path.Combine(fixture,"settings","할 일.json"),"Relative todo source not resolved from the root: "+sources.TodoSource);
+            Check(sources.TodoCloudFolder==Path.Combine(fixture,"lib","drive"),"Todo cloudFolder did not expand environment variables: "+sources.TodoCloudFolder);
             Check(sources.UsageRows.Select(row=>$"{row.Id}|{row.Label}|{row.Link}").SequenceEqual(["claude|Claude|https://claude.ai/settings/usage","local-1|로컬|"]),"Usage rows read incorrectly");
-            Settings(new{widget=new{todo=new{source="%FIXTURE_LIB%\\todo.json"}}});
-            Check(WidgetSettings.Read(fixture,env).TodoSource==Path.Combine(fixture,"lib","todo.json"),"Todo source did not expand environment variables");
+            Settings(new{widget=new{todo=new{source="%FIXTURE_LIB%\\todo.json",cloudFolder="~/Drive/ADE Next"}}});
+            var expandedCloud=WidgetSettings.Read(fixture,env);
+            Check(expandedCloud.TodoSource==Path.Combine(fixture,"lib","todo.json"),"Todo source did not expand environment variables");
+            Check(expandedCloud.TodoCloudFolder==Path.Combine(home,"Drive","ADE Next"),"Todo cloudFolder did not expand ~");
             Settings(new{widget=new{todo=new{source="~/Documents/할 일.json"}}});
             Check(WidgetSettings.Read(fixture,env).TodoSource==Path.Combine(home,"Documents","할 일.json"),"Todo source did not expand ~");
             var app=Path.Combine(fixture,"ADE");Directory.CreateDirectory(app);

@@ -107,7 +107,7 @@ static class WidgetDesignTest
             foreach(var name in new[]{"firstCardBounds","monitorButtonBounds"})foreach(var edge in new[]{"left","top","right","bottom"})yield return Number(layout,name,edge);
             foreach(var name in new[]{"taskViewport","usageBounds","reviewBounds"})foreach(var edge in new[]{"top","bottom"})yield return Number(layout,name,edge);
             foreach(var name in new[]{"viewportLeft","viewportRight","reviewLeft","reviewRight"})yield return layout.GetProperty(name).GetInt32();
-            foreach(var list in new[]{"cardBounds","usageTargetBounds","usageLinkBounds"})
+            foreach(var list in new[]{"cardBounds","toggleButtonBounds","usageTargetBounds","usageLinkBounds"})
                 foreach(var item in layout.GetProperty(list).EnumerateArray())foreach(var edge in new[]{"left","top","right","bottom"})yield return item.GetProperty(edge).GetInt32();
             foreach(var name in new[]{"scrollTrack","scrollThumb"})foreach(var edge in new[]{"left","top","right","bottom"})yield return Number(layout,name,edge);
             foreach(var provider in layout.GetProperty("usageGaugeBounds").EnumerateObject())foreach(var gauge in provider.Value.EnumerateArray())
@@ -132,6 +132,129 @@ static class WidgetDesignTest
         ScaleCheck("none",Fixture(null));
         ScaleCheck("todo-only",Fixture(todoFile));
         ScaleCheck("usage-only",Fixture(null,bothRows));
+
+        // 더보기 / 접기: 4개 이상이면 기본 3개만 보이고 '더보기 (+N)' 버튼으로 펼친다.
+        var manyUser=Enumerable.Range(1,5).Select(i=>new ActionItem("프로젝트 "+i,$"사용자 할 일 {i}","근거 "+i,"decision","high","더보기 검사",root,null,"u-"+i)).ToArray();
+        var manyAgent=Enumerable.Range(1,4).Select(i=>new ActionItem("프로젝트 "+i,$"에이전트 할 일 {i}","근거 "+i,"next","medium","더보기 검사",root,null,"a-"+i)).ToArray();
+        Write("priorities.json",new Snapshot(1,DateTimeOffset.Now.ToString("o"),"design-fixture-more","더보기 검사",manyUser,manyAgent,[]));
+        ScaleCheck("more",standard);
+        // 토글 버튼 포함 SectionHeight가 실제 그려진 아래 끝과 정확히 일치하는지 고정 높이(todo-only)에서 무조건 단언한다.
+        using(var exactHeight=new Widget(root,true,directory,1020,1,Fixture(todoFile))){
+            exactHeight.CreateControl();
+            var exactLayout=Render(exactHeight,"native-dark-more-exact-height");
+            var exactToggles=exactLayout.GetProperty("toggleButtonBounds").EnumerateArray().ToArray();
+            var exactExpectedBottom=Number(exactLayout,"taskViewport","top")+exactLayout.GetProperty("taskContentHeight").GetInt32();
+            Assert(exactExpectedBottom<=Number(exactLayout,"taskViewport","bottom"),"1020px todo-only viewport fits all collapsed cards and toggle buttons");
+            Assert(exactToggles.Length==2&&exactToggles[1].GetProperty("label").GetString()=="더보기 (+1)"&&exactToggles[1].GetProperty("bottom").GetInt32()==exactExpectedBottom,"SectionHeight matches rendered bottom of toggle button");
+        }
+        using(var moreWidget=new Widget(root,true,directory,null,1,standard)){
+            moreWidget.CreateControl();
+            var collapsed=Render(moreWidget,"native-dark-more-collapsed");
+            Assert(collapsed.GetProperty("userActionIds").GetArrayLength()==5&&collapsed.GetProperty("codexActionIds").GetArrayLength()==4,"Source keeps all 5+4 actions");
+            Assert(collapsed.GetProperty("renderedCardCount").GetInt32()==6,"Collapsed view renders 3+3 cards by default");
+            var toggles=collapsed.GetProperty("toggleButtonBounds").EnumerateArray().ToArray();
+            Assert(toggles.Length>=1&&toggles[0].GetProperty("label").GetString()=="더보기 (+2)","User section shows '더보기 (+2)'");
+            Assert(collapsed.GetProperty("expandedSections").GetArrayLength()==0,"No section starts expanded");
+            var userBtnPt=new Point(toggles[0].GetProperty("left").GetInt32()+10,toggles[0].GetProperty("top").GetInt32()+10);
+            moreWidget.TestHover(userBtnPt);Render(moreWidget,"native-dark-more-hover");
+            using(var b1=new Bitmap(Path.Combine(root,"qa","native-dark-more-collapsed.png")))using(var b2=new Bitmap(Path.Combine(root,"qa","native-dark-more-hover.png"))){
+                Assert(moreWidget.TestPointerIsHand()&&b1.GetPixel(userBtnPt.X,userBtnPt.Y)!=b2.GetPixel(userBtnPt.X,userBtnPt.Y),"Hovering '더보기' changes cursor to Hand and redraws hover surface");
+            }
+            moreWidget.TestClick(userBtnPt);
+            var expandedUser=Render(moreWidget,"native-dark-more-expanded-user");
+            Assert(expandedUser.GetProperty("renderedCardCount").GetInt32()==8,"Clicking user '더보기' expands to 5+3 cards");
+            Assert(expandedUser.GetProperty("expandedSections").EnumerateArray().Select(x=>x.GetString()).SequenceEqual(["내가 할 일"]),"Only user section is expanded");
+            Assert(expandedUser.GetProperty("toggleButtonBounds").EnumerateArray().First().GetProperty("label").GetString()=="접기","Expanded section button reads '접기'");
+            Assert(expandedUser.GetProperty("taskContentHeight").GetInt32()>collapsed.GetProperty("taskContentHeight").GetInt32(),"Expanding increases taskContentHeight");
+            // 스크롤 끝까지 내려도 카드·토글 버튼 모두 뷰포트 안에 머문다.
+            moreWidget.TestScroll(int.MaxValue);
+            var expandedScrolled=Render(moreWidget,"native-dark-more-expanded-scrolled");
+            Assert(expandedScrolled.GetProperty("taskInteractiveBottom").GetInt32()<=Number(expandedScrolled,"taskViewport","bottom"),"Scrolled cards and toggle buttons stay inside taskViewport");
+            // 에이전트 구역도 펼쳐서 5+4=9개 확인.
+            var agentToggle=expandedScrolled.GetProperty("toggleButtonBounds").EnumerateArray().First(t=>t.GetProperty("section").GetString()=="에이전트가 이어갈 일");
+            Assert(agentToggle.GetProperty("label").GetString()=="더보기 (+1)","Agent section shows '더보기 (+1)'");
+            moreWidget.TestClick(new Point(agentToggle.GetProperty("left").GetInt32()+10,agentToggle.GetProperty("top").GetInt32()+10));
+            var expandedBoth=Render(moreWidget,"native-dark-more-expanded-both");
+            Assert(expandedBoth.GetProperty("renderedCardCount").GetInt32()==9&&expandedBoth.GetProperty("expandedSections").GetArrayLength()==2,"Clicking agent '더보기' expands to 5+4 cards");
+            // 리로드해도 4개 이상이면 펼침 상태 유지.
+            Write("priorities.json",new Snapshot(1,DateTimeOffset.Now.ToString("o"),"design-fixture-more-2","갱신 유지 검사",manyUser,manyAgent,[]));
+            moreWidget.TestReloadSnapshot();
+            var keptExpanded=Render(moreWidget,"native-dark-more-reload-kept");
+            Assert(keptExpanded.GetProperty("expandedSections").GetArrayLength()==2,"Reloading >3 items preserves expanded state");
+            // 사용자 구역 접기(스크롤 0으로 복귀 확인).
+            moreWidget.TestScroll(0);
+            var atTop=Render(moreWidget,"native-dark-more-top");
+            var collapseUser=atTop.GetProperty("toggleButtonBounds").EnumerateArray().First(t=>t.GetProperty("section").GetString()=="내가 할 일");
+            moreWidget.TestClick(new Point(collapseUser.GetProperty("left").GetInt32()+10,collapseUser.GetProperty("top").GetInt32()+10));
+            var collapsedUser=Render(moreWidget,"native-dark-more-collapsed-user");
+            Assert(collapsedUser.GetProperty("renderedCardCount").GetInt32()==7&&collapsedUser.GetProperty("expandedSections").EnumerateArray().Select(x=>x.GetString()).SequenceEqual(["에이전트가 이어갈 일"])&&collapsedUser.GetProperty("taskScroll").GetInt32()==0,"Clicking '접기' collapses user section back to 3 cards");
+            // 3개 이하로 줄면 토글 제거 + 펼침 상태 초기화.
+            Write("priorities.json",new Snapshot(1,DateTimeOffset.Now.ToString("o"),"design-fixture-small","3개 이하로 축소",manyUser.Take(2).ToArray(),manyAgent.Take(1).ToArray(),[]));
+            moreWidget.TestReloadSnapshot();
+            var shrunk=Render(moreWidget,"native-dark-more-shrunk");
+            Assert(shrunk.GetProperty("renderedCardCount").GetInt32()==3&&shrunk.GetProperty("toggleButtonBounds").GetArrayLength()==0&&shrunk.GetProperty("expandedSections").GetArrayLength()==0,"Shrinking to <=3 items removes toggle buttons and clears expanded state");
+        }
+        // 카드 선택 · 해제 · 재로드 유지 · 접기 해제 · threadId 단독 실행 가능 검사.
+        var selUser=Enumerable.Range(1,4).Select(i=>new ActionItem("프로젝트 "+i,$"선택 할 일 {i}","근거 "+i,"decision","high","선택 검사",root,$"01a25a60-0000-0000-0000-00000000000{i}","sel-u-"+i)).ToArray();
+        var selAgent=new[]{new ActionItem("스레드전용","threadId만 있는 작업","projectPath 없이도 선택 가능","next","high","선택 검사",null,"01a25a60-0000-0000-0000-000000000099","sel-a-1")};
+        Write("priorities.json",new Snapshot(1,DateTimeOffset.Now.ToString("o"),"design-fixture-select","선택 검사",selUser,selAgent,[]));
+        using(var selWidget=new Widget(root,true,directory,null,1,standard)){
+            selWidget.CreateControl();
+            var baseLayout=Render(selWidget,"native-dark-select-base");
+            Assert(selWidget.TestSelectedAction() is null,"No card is selected initially");
+            var cards=baseLayout.GetProperty("cardBounds").EnumerateArray().ToArray();
+            var card1Pt=new Point(cards[0].GetProperty("left").GetInt32()+12,cards[0].GetProperty("top").GetInt32()+12);
+            var card2Pt=new Point(cards[1].GetProperty("left").GetInt32()+12,cards[1].GetProperty("top").GetInt32()+12);
+            var agentCardPt=new Point(cards[3].GetProperty("left").GetInt32()+12,cards[3].GetProperty("top").GetInt32()+12);
+            selWidget.TestClick(card1Pt);
+            var selected1=Render(selWidget,"native-dark-select-1");
+            Assert(selWidget.TestSelectedAction()?.Id=="sel-u-1"&&selected1.GetProperty("selectedActionId").GetString()=="sel-u-1"&&selected1.GetProperty("selectedSection").GetString()=="내가 할 일","Clicking a card selects it");
+            using(var b0=new Bitmap(Path.Combine(root,"qa","native-dark-select-base.png")))using(var b1=new Bitmap(Path.Combine(root,"qa","native-dark-select-1.png"))){
+                Assert(b0.GetPixel(card1Pt.X,card1Pt.Y)!=b1.GetPixel(card1Pt.X,card1Pt.Y),"Selected card redraws with selected surface");
+            }
+            // threadId만 있는 에이전트 카드도 선택 가능(Hand 커서 + 선택 상태).
+            selWidget.TestHover(agentCardPt);
+            Assert(selWidget.TestPointerIsHand(),"Task with threadId only shows Hand cursor");
+            selWidget.TestClick(agentCardPt);
+            Assert(selWidget.TestSelectedAction()?.Id=="sel-a-1","Clicking threadId-only agent card selects it");
+            // Esc로 선택 해제.
+            selWidget.TestKeyDown(Keys.Escape);
+            Assert(selWidget.TestSelectedAction() is null,"Escape clears selected task");
+            // 다시 선택 후 같은 카드 재클릭 토글 해제.
+            selWidget.TestClick(card2Pt);
+            Assert(selWidget.TestSelectedAction()?.Id=="sel-u-2","Clicking second card selects it");
+            selWidget.TestClick(card2Pt);
+            Assert(selWidget.TestSelectedAction() is null,"Clicking selected card again clears selection");
+            // 선택 후 빈 영역(제목 왼쪽 여백) 클릭 시 해제.
+            selWidget.TestClick(card2Pt);
+            selWidget.TestClick(new Point(8,8));
+            Assert(selWidget.TestSelectedAction() is null,"Clicking empty area clears selection");
+            // 재로드 시 항목 1이 사라지고 항목 2가 1번 자리로 올라와도 내용 매칭으로 같은 작업 선택 유지.
+            selWidget.TestClick(card2Pt);
+            var shifted=new[]{selUser[1] with{Id="sel-u-1"},selUser[2] with{Id="sel-u-2"}};
+            Write("priorities.json",new Snapshot(1,DateTimeOffset.Now.ToString("o"),"design-fixture-select-shift","이동 후 유지",shifted,selAgent,[]));
+            selWidget.TestReloadSnapshot();
+            Assert(selWidget.TestSelectedAction()?.Action=="선택 할 일 2","Reload keeps the same selected task even after earlier items shift");
+            // 선택했던 작업이 목록에서 사라지면 선택 해제.
+            Write("priorities.json",new Snapshot(1,DateTimeOffset.Now.ToString("o"),"design-fixture-select-gone","사라짐",new[]{selUser[2]},selAgent,[]));
+            selWidget.TestReloadSnapshot();
+            Assert(selWidget.TestSelectedAction() is null,"Reload clears selection when selected task disappears");
+            // 펼친 구역의 4번째 카드 선택 후 접기 누르면 숨겨진 선택 해제.
+            Write("priorities.json",new Snapshot(1,DateTimeOffset.Now.ToString("o"),"design-fixture-select-fold","접기 해제",selUser,selAgent,[]));
+            selWidget.TestReloadSnapshot();
+            var beforeFold=Render(selWidget,"native-dark-select-before-fold");
+            var moreBtn=beforeFold.GetProperty("toggleButtonBounds").EnumerateArray().First();
+            selWidget.TestClick(new Point(moreBtn.GetProperty("left").GetInt32()+10,moreBtn.GetProperty("top").GetInt32()+10));
+            var expandedSel=Render(selWidget,"native-dark-select-expanded");
+            var card4=expandedSel.GetProperty("cardBounds").EnumerateArray().ElementAt(3);
+            selWidget.TestClick(new Point(card4.GetProperty("left").GetInt32()+12,card4.GetProperty("top").GetInt32()+12));
+            Assert(selWidget.TestSelectedAction()?.Id=="sel-u-4","Clicking 4th card in expanded section selects it");
+            var collapseBtn=expandedSel.GetProperty("toggleButtonBounds").EnumerateArray().First();
+            selWidget.TestClick(new Point(collapseBtn.GetProperty("left").GetInt32()+10,collapseBtn.GetProperty("top").GetInt32()+10));
+            Assert(selWidget.TestSelectedAction() is null,"Collapsing section clears selection of hidden 4th card");
+        }
+        // 다음 테스트를 위해 3+3 픽스처 복원.
+        Write("priorities.json",new Snapshot(1,DateTimeOffset.Now.ToString("o"),"design-fixture-scale","배율 검사",user,codex,[]));
 
         // 할 일 출처. 출처가 없거나 파일이 없으면 할 일 영역이 없고 제목 자리에 이름을 쓰며, 위젯은 내용 높이로 준다.
         JsonElement Show(string name,WidgetSettings settings){using var target=new Widget(root,true,directory,null,1,settings);target.CreateControl();return Render(target,name);}
@@ -212,6 +335,25 @@ static class WidgetDesignTest
                 layout.GetProperty("height").GetInt32()==layout.GetProperty("fitHeight").GetInt32()&&Number(layout,"reviewBounds","bottom")<=layout.GetProperty("height").GetInt32()-28,"Broken settings.json is announced under the title");
         }
         Directory.CreateDirectory(Path.Combine(root,"qa"));
+        // 숨긴 할 일 읽기(ReadDismissed) 및 수동 추가 카드(!IsActionable) 파싱·호버 검사.
+        File.WriteAllText(Path.Combine(directory,"todo-overrides.json"),"\uFEFF"+JsonSerializer.Serialize(new{
+            schemaVersion=1,
+            dismissed=new object[]{
+                new{key="user::sample::숨긴 항목",section="user",project="Sample & Co",action="완료된 항목 1",dismissedAt=DateTimeOffset.Now.ToString("o")}
+            }
+        }));
+        var readDismissed=TodoCloudSync.ReadDismissed(directory);
+        Assert(readDismissed.Count==1&&readDismissed[0].Project=="Sample & Co"&&readDismissed[0].Action=="완료된 항목 1","TodoCloudSync.ReadDismissed reads BOM-prefixed overrides safely");
+        File.WriteAllText(Path.Combine(directory,"todo-overrides.json"),"{broken");
+        Assert(TodoCloudSync.ReadDismissed(directory).Count==0,"TodoCloudSync.ReadDismissed returns empty on corrupt JSON");
+        var manualOnly=new[]{new ActionItem("수동프로젝트","Claude 요청함으로 추가된 할 일","경로와 스레드 없음","next","high","Claude 요청함",null,null,"manual-1")};
+        Assert(!Widget.IsActionable(manualOnly[0]),"Manual todo without projectPath/threadId is not actionable for Pi launch");
+        Write("priorities.json",new Snapshot(1,DateTimeOffset.Now.ToString("o"),"design-fixture-manual","수동 카드",manualOnly,[],[]));
+        using(var manualWidget=new Widget(root,true,directory,null,1,standard)){
+            manualWidget.CreateControl();
+            var manualLayout=Render(manualWidget,"native-dark-manual-card");
+            Assert(manualLayout.GetProperty("drawnCardCount").GetInt32()==1,"Manual card renders normally in widget");
+        }
         passed=true;
         File.WriteAllText(Path.Combine(root,"qa","design-native-test.json"),JsonSerializer.Serialize(new{passed=true,verifiedAt=DateTimeOffset.Now,checks,apiCallsAdded=0,scope="Isolated native Windows Forms rendering and command handlers; no physical desktop input"},Program.Json));
         } catch (Exception ex) {

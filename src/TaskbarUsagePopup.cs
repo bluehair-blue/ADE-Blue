@@ -454,12 +454,16 @@ sealed class TaskbarUsagePopup : Form
             }
             else
             {
+                DateTimeOffset observedAt = default;
+                var hasObserved = reading is not null && DateTimeOffset.TryParse(reading.ObservedAt, out observedAt);
                 foreach (var win in windows)
                 {
                     var rem = TaskbarLayout.RemainingPercent(win.UsedPercent);
                     var winAttn = TaskbarLayout.IsWindowAttention(reading, hasErr, rem, now);
+                    var resetPassed = hasObserved && Usage.WindowResetPassed(win, observedAt, now);
                     var leftLabel = $"{win.Label} · {TaskbarLayout.FormatPercent(rem)} 남음";
-                    var resetText = win.ResetAt is not null ? "재설정 " + KoreaTime(win.ResetAt)
+                    var resetText = resetPassed ? "초기화 지남 · 새로고침 필요"
+                        : win.ResetAt is not null ? "재설정 " + KoreaTime(win.ResetAt)
                         : win.ResetLabel is not null ? win.ResetLabel : "";
 
                     TextRenderer.DrawText(g, leftLabel, boldSmallFont, new Rectangle(cx, cy, innerW / 2 + S(20), S(18)),

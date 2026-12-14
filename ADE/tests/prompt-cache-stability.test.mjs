@@ -56,6 +56,9 @@ test('Pi main sends the same system prompt on the next instruction and reports w
  const system=messages=>JSON.stringify(messages.filter(message=>message.role==='system')),notices=messages=>JSON.stringify(messages).split('Workspace update.').length-1;
  await host.runtime.session.prompt('FIRST');
  assert.equal(requests.length,1);assert.match(system(requests[0]),/Project entries/);assert.equal(notices(requests[0]),0);
+ // 날짜 알림은 시스템 프롬프트가 아니라 첫 대화 꼬리에 한 번만 붙는다.
+ assert.doesNotMatch(system(requests[0]),/Current date:/);
+ assert.equal(JSON.stringify(requests[0]).split('Current date: ').length-1,1);
  // 지시 사이에 파일이 생기고 동료 워커가 늘어난다.
  fs.writeFileSync(path.join(projectPath,'report.md'),'x');
  await host.command({type:'context',peers:[...(monitor.peers??[]),{id:'peer-2',name:'CLAUDE · 의견'}]});
@@ -70,4 +73,5 @@ test('Pi main sends the same system prompt on the next instruction and reports w
  // 달라진 것이 없으면 알림을 더 붙이지 않는다.
  await host.runtime.session.prompt('THIRD');
  assert.equal(requests.length,3);assert.equal(system(requests[2]),system(requests[0]));assert.equal(notices(requests[2]),1);
+ assert.equal(JSON.stringify(requests[2]).split('Current date: ').length-1,1);
 });

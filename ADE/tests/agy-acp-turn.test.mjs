@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {EventEmitter} from 'node:events';
 import {PassThrough} from 'node:stream';
-import {runAgyAcpTurn,createAgyAcpClient} from '../src/agy-acp-client.mjs';
+import {runAgyAcpTurn,createAgyAcpClient,evaluateAcpPermission} from '../src/agy-acp-client.mjs';
 import {createAgyStepReader,settleAgyRun} from '../src/agy-worker.mjs';
 
 // 가짜 ACP 클라이언트. script(onUpdate, onGuardBlock)가 한 턴 동안의 갱신을 내보내고 session/prompt의 결과를 돌려준다.
@@ -160,4 +160,24 @@ test('the time limit covers the whole run, whether AGY stalls before or after th
  const stalled=fakeAgy({answer:()=>{}});
  assert.equal((await turn(stalled,{timeoutMs:60})).status,'timeout');
  assert.deepEqual([stalled.state.sent,stalled.state.exited],[['initialize'],true]);
+});
+
+test('readOnly ACP permission gate default-denies commands and non-read tools, and runAgyAcpTurn passes plan mode',async()=>{
+ const opts=[{optionId:'allow',kind:'allow_once'},{optionId:'deny',kind:'reject_once'}];
+ const cmd=evaluateAcpPermission({options:opts,toolCall:{name:'run_command',kind:'execute',args:{CommandLine:'git status'}}},{readOnly:true});
+ assert.equal(cmd.allow,false);assert.equal(cmd.optionId,'deny');assert.equal(cmd.verdict.rule,'read_only');
+ const write=evaluateAcpPermission({options:opts,toolCall:{name:'write_file',kind:'edit'}},{readOnly:true});
+ assert.equal(write.allow,false);assert.equal(write.optionId,'deny');
+ const unknown=evaluateAcpPermission({options:opts,toolCall:{name:'custom_tool',kind:'other'}},{readOnly:true});
+ assert.equal(unknown.allow,false);assert.equal(unknown.optionId,'deny');
+ const read=evaluateAcpPermission({options:opts,toolCall:{name:'read_file',kind:'read'}},{readOnly:true});
+ assert.equal(read.allow,true);assert.equal(read.optionId,'allow');
+ const grep=evaluateAcpPermission({options:opts,toolCall:{name:'grep_search'}},{readOnly:true});
+ assert.equal(grep.allow,true);
+
+ const {seen,clientFactory}=fakeClient(async onUpdate=>{onUpdate(text('읽기 전용 답'));return {stopReason:'end_turn'};});
+ const res=await runAgyAcpTurn({exe:'agy.exe',model:'gemini-4-neon-high',prompt:'검토',cwd:'C:\\p',readOnly:true,clientFactory});
+ assert.equal(res.status,'ok');
+ assert.equal(seen.options.readOnly,true);
+ assert.equal(seen.prompts[0].mode,'plan');
 });

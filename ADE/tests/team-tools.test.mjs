@@ -10,8 +10,8 @@ test('only coordinators receive delegation/status tool schemas',()=>{
 
 test('delegated tasks accept attention, model and reasoning level, and attention can be changed later',async()=>{
  const sent=[],tools=createTeamTools({role:'main',send:m=>sent.push(m)}),item=tools[0].parameters.properties.tasks.items;
- assert.deepEqual(item.properties.attention.enum,['high','normal','low']);assert.equal(item.properties.model.type,'string');assert.deepEqual(item.properties.thinkingLevel.enum,['off','minimal','low','medium','high','xhigh','max']);
- assert.deepEqual(item.required,['provider','instruction'],'attention, model and level stay optional');assert.equal(tools[0].parameters.properties.purpose.type,'string');
+ assert.deepEqual(item.properties.attention.enum,['high','normal','low']);assert.equal(item.properties.model.type,'string');assert.deepEqual(item.properties.thinkingLevel.enum,['off','minimal','low','medium','high','xhigh','max']);assert.equal(item.properties.readOnly.type,'boolean');
+ assert.deepEqual(item.required,['provider','instruction'],'attention, model, level and readOnly stay optional');assert.equal(tools[0].parameters.properties.purpose.type,'string');
  const change=tools[2];assert.deepEqual(change.parameters.required,['taskId','attention']);assert.deepEqual(change.parameters.properties.attention.enum,['high','normal','low']);
  const run=change.execute('call',{taskId:'t1',attention:'high'});assert.deepEqual(sent[0].args,{taskId:'t1',attention:'high'});assert.equal(sent[0].name,'set_task_attention');
  tools.handleMessage({type:'team_response',id:sent[0].id,result:{id:'t1',attention:'high',previous:'normal',changed:true}});assert.equal((await run).details.changed,true);

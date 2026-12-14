@@ -133,11 +133,12 @@ test('a response that ends in an error leaves the last provider stream events in
  const chunk=(choices,extra={})=>({id:'c1',object:'chat.completion.chunk',created:1,model:'kimi-k3',choices,...extra}),usage={prompt_tokens:3,completion_tokens:2,total_tokens:5};
  // 운영에서 본 모양(2026-11-21, Copilot의 Gemini 4 Neon): 추론만 흐르다가 사용량이 오고 종료 사유 없이 끝난다.
  // 원래 연결이 있는 모델이면 이 오류에서 그쪽으로 넘어가므로(copilot-route) Copilot에만 있는 모델로 본다.
+ // Pi 1.9.1에서 kimi-k3가 내장 목록에서 빠져 Copilot의 Gemini 정의(Chat Completions)를 그 이름으로 빌린다.
  const cut=[chunk([{index:0,delta:{role:'assistant',reasoning_text:'r'.repeat(1000)},finish_reason:null}]),chunk([],{usage})];
  const whole=[chunk([{index:0,delta:{role:'assistant',content:'ok'},finish_reason:null}]),chunk([{index:0,delta:{},finish_reason:'stop'}],{usage})];
  let script=cut;
  globalThis.fetch=async input=>{const url=new URL(String(input?.url??input));if(url.host!=='api.individual.githubcopilot.com')throw Error('unexpected request: '+url.host);return new Response([...script.map(item=>JSON.stringify(item)),'[DONE]'].map(line=>'data: '+line+'\n\n').join(''),{status:200,headers:{'content-type':'text/event-stream'}});};
- const ask=async options=>{const runtime=await createRuntime({runtimeDir:root,onEvent:event=>events.push(event)});try{const result=await runtime.modelRuntime.streamSimple(runtime.getModel('copilot','kimi-k3'),{messages:[{role:'user',content:'hi',timestamp:Date.now()}]},{maxRetries:0,...options}).result();await new Promise(resolve=>setImmediate(resolve));return result;}finally{runtime.close();}};
+ const ask=async options=>{const runtime=await createRuntime({runtimeDir:root,onEvent:event=>events.push(event)});try{const model={...runtime.getModel('copilot','gemini-4-neon'),id:'kimi-k3',name:'kimi-k3'};assert.equal(model.api,'openai-completions');const result=await runtime.modelRuntime.streamSimple(model,{messages:[{role:'user',content:'hi',timestamp:Date.now()}]},{maxRetries:0,...options}).result();await new Promise(resolve=>setImmediate(resolve));return result;}finally{runtime.close();}};
  const tails=()=>events.filter(event=>event.phase==='stream_tail');
  let observed=0;const failed=await ask({onProviderStreamEvent:()=>{observed++;}});
  assert.equal(failed.stopReason,'error');assert.equal(failed.errorMessage,'Stream ended without finish_reason');assert.equal(observed,2,'the caller still sees every event');

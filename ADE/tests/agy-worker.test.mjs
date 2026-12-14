@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {AGY_PREFACE,AGY_TASK_TIMEOUT_MS,HANDBACK_MARK,settleAgyRun,createAgyStepReader,handoffMessage,agyRouteLabel,createAgyFirst} from '../src/agy-worker.mjs';
+import {createWorkerHandoff,namesAdeTool} from '../src/worker-handoff.mjs';
 
 const usage={input_tokens:2562,output_tokens:258,thinking_tokens:37,cache_read_tokens:11412,total_tokens:2820};
 const answered=(text,extra={})=>({status:'ok',text,usage,durationMs:2000,conversationId:'c1',model:'gemini-4-neon-medium',...extra});
@@ -175,4 +176,99 @@ test('a cancelled run ends as cancelled and is not handed on, and the request is
  const agy=createAgyFirst({enabled:true,exe:()=>'agy.exe',runtimeDir:'runtime',provider:'google-vertex',model:'gemini-4-neon',thinking:'medium',cwd:'C:\\p',connectionLabel:'Gemini 연결',emit:seen.emit,record:input=>started.push(input),tryFirst:async input=>input.run({exe:input.exe,model:'gemini-4-neon-medium',prompt:input.prompt,cwd:input.cwd}),runTurn:async()=>answered('답'),refreshUsage:()=>{}});
  assert.equal((await agy.run({runId:'r1',taskId:'t1',message:'작업'})).completion.type,'run_finished');
  assert.deepEqual(started.map(input=>[input.model,input.prompt]),[['gemini-4-neon-medium',AGY_PREFACE+'\n\n작업']]);
+});
+
+test('the preface tells the delegated run that it is not the session the user instructs directly',()=>{
+ const lines=AGY_PREFACE.split('\n');
+ assert.equal(lines[1],'For delegated work you are not the session the user instructs directly: return the result to the director, who handles roadmap updates and having the work reviewed.');
+ assert.equal(lines.length,4);assert.match(lines[0],/^You are running as a delegated worker of the ADE director/);assert.match(lines[3],new RegExp(HANDBACK_MARK));
+});
+
+test('after a Gemini run usage is measured again only for the results that spent quota or ended oddly, with the usual interval',async()=>{
+ const refreshed=async result=>{const refreshes=[],agy=createAgyFirst({enabled:true,exe:()=>'agy.exe',runtimeDir:'runtime',provider:'google-vertex',model:'gemini-4-neon',thinking:'medium',cwd:'C:\\p',connectionLabel:'Gemini 연결',emit:()=>{},tryFirst:async()=>result,refreshUsage:input=>{refreshes.push(input);}});await agy.run({runId:'r1',taskId:'t1',message:'작업'});return refreshes;};
+ for(const result of [answered('답'),{status:'exhausted',message:'RESOURCE_EXHAUSTED'},answered('읽지 못함',{deniedActions:['ReadFile']}),answered(`${HANDBACK_MARK} MCP 필요`)])assert.deepEqual(await refreshed(result),[{exe:'agy.exe',runtimeDir:'runtime',reserveRatio:0.2}],result.status);
+ for(const status of ['timeout','failed','empty','logged_out','unsupported','missing','reserve_low','skipped'])assert.deepEqual(await refreshed({status,message:'x'}),[],status);
+});
+
+// Anthropic 워커의 AGY 단계: 3p 판정 자리에 가짜를 넣고, worker.mjs가 주는 것과 같은 설정(Claude CLI로 넘김, ADE 도구를 짚은 지시 건너뜀, 실행 뒤 3p 다시 재기)으로 만든다.
+function harness3p(results,{handoff=createWorkerHandoff(),runTurn}={}){
+ const seen=collect(),calls=[],refreshes=[];let step=0;
+ const tryFirst=async input=>{calls.push(input);const next=results[Math.min(step++,results.length-1)];return typeof next==='function'?next(input):next;};
+ const agy=createAgyFirst({enabled:true,exe:()=>'agy.exe',runtimeDir:'runtime',provider:'anthropic',model:'claude-opus-5-5',thinking:'high',cwd:'C:\\p',connectionLabel:'Claude 연결',emit:seen.emit,tryFirst,...(runTurn?{runTurn}:{}),refreshUsage:input=>{refreshes.push(input);},handoff,nextStage:'claudeCli',skip:namesAdeTool,forceRefresh:true,usageGroup:'3p'});
+ return {agy,seen,calls,refreshes,handoff};
+}
+// 가짜 판정이 AGY를 실제로 띄운 것처럼 run을 부른다.
+const launches=input=>input.run({exe:input.exe,model:'claude-opus-5-5-high',prompt:input.prompt,cwd:input.cwd,onStep:input.onStep});
+
+test('an Anthropic run AGY 3p cannot take goes on to Claude CLI, with the reason on the route line and no connection named',async()=>{
+ const recheckAt=Date.now()+3_600_000;
+ for(const [result,label] of [
+  [{status:'five_hour_low',group:'3p',remaining:0.04,recheckAt,model:'claude-opus-5-5-high'},'AGY 5시간 잔여 4% · Claude CLI로 넘김'],
+  [{status:'reserve_low',group:'3p',remaining:0.03,recheckAt,model:'claude-opus-5-5-high'},'AGY 주간 잔여 3% · Claude CLI로 넘김'],
+  [{status:'usage_unknown',group:'3p',model:'claude-opus-5-5-high',message:'확인하지 못했습니다.'},'AGY 사용량 미확인 · Claude CLI로 넘김'],
+  [{status:'exhausted',group:'3p',recheckAt,model:'claude-opus-5-5-high'},'AGY 한도 소진 · Claude CLI로 넘김'],
+  [{status:'timeout',message:'지연'},'AGY 응답 지연 · Claude CLI로 넘김'],[{status:'failed',message:'boom'},'AGY 오류 · Claude CLI로 넘김'],[{status:'missing',message:'없음'},'AGY 실행 파일 없음 · Claude CLI로 넘김'],
+  [answered(`${HANDBACK_MARK} MCP 필요`),'AGY가 넘김 · Claude CLI로 넘김'],[answered('읽지 못함',{deniedActions:['ReadFile']}),'AGY 도구 거절 · Claude CLI로 넘김'],
+ ]){
+  const h=harness3p([result]),outcome=await h.agy.run({runId:'r1',taskId:'t1',message:'작업 지시'});
+  assert.equal(outcome.completion,undefined,label);assert.ok(outcome.message.endsWith('작업 지시'),label);
+  assert.deepEqual(h.seen.of('route').map(event=>[event.via,event.label]),[['claude-cli',label]]);
+  assert.deepEqual(h.handoff.trail,[label]);assert.equal(h.handoff.last.stage,'agy');
+  assert.deepEqual(h.refreshes,[],'AGY was not started, so there is nothing new to measure');
+ }
+ // 판정에는 위임 실행인지와 작업 폴더, 읽기 전용, 이어 가는 실행인지가 함께 간다.
+ const h=harness3p([{status:'timeout',message:'지연'}]);await h.agy.run({runId:'r1',taskId:'t1',message:'작업 지시'});
+ const [call]=h.calls;assert.deepEqual([call.provider,call.model,call.thinking,call.taskId,call.cwd,call.readOnly,Boolean(call.continuation)],['anthropic','claude-opus-5-5','high','t1','C:\\p',false,false]);
+ assert.equal(h.seen.of('route')[0].reason,'지연');
+ // 판정이 던져도 Claude CLI로 이어진다.
+ const thrown=harness3p([()=>{throw new Error('boom');}]);
+ assert.deepEqual(await thrown.agy.run({runId:'r1',taskId:'t1',message:'작업'}),{message:'작업'});assert.equal(thrown.seen.of('route')[0].label,'AGY 오류 · Claude CLI로 넘김');
+});
+
+test('work AGY 3p had started is closed off and marked on the screen, Claude CLI is told to check the current state, and usage is measured again whenever AGY really ran',async()=>{
+ const h=harness3p([launches],{runTurn:async input=>{input.onStep(says(1,'파일을 고치는 중입니다.'));input.onStep(tool(2,'ACTIVE','write_file',{Path:'C:\\p\\a.txt'}));return {status:'timeout',message:'1200초 안에 답하지 않았습니다.'};}});
+ const outcome=await h.agy.run({runId:'r1',taskId:'t1',message:'작업 지시'});
+ assert.match(outcome.message,/stopped before it was finished \(1200초 안에 답하지 않았습니다\.\)/);assert.match(outcome.message,/Check the current state first/);assert.ok(outcome.message.endsWith('Instruction:\n작업 지시'));
+ assert.equal(outcome.message,h.handoff.messageFor('claudeCli','작업 지시'));
+ assert.deepEqual(h.seen.events.map(event=>event.type),['output','tool_start','tool_end','route','output']);
+ assert.equal(h.seen.of('tool_end')[0].isError,true);assert.equal(h.seen.of('output')[1].delta,'\n\n---\nAGY 응답 지연 · Claude CLI로 넘김\n\n');
+ assert.deepEqual(h.refreshes,[{exe:'agy.exe',runtimeDir:'runtime',reserveRatio:0.2,force:true,group:'3p'}]);
+ // 띄운 실행은 어떻게 끝났든 다시 잰다. Gemini 쪽은 재지 않는 결과(지연, 오류, 빈 답)도 그렇다.
+ for(const result of [answered('3p의 답',{model:'claude-opus-5-5-high'}),{status:'failed',message:'boom'},{status:'empty',message:'빈 답'},{status:'exhausted',message:'RESOURCE_EXHAUSTED'},{status:'logged_out',message:'not logged in'}]){
+  const ran=harness3p([launches],{runTurn:async()=>result});await ran.agy.run({runId:'r1',taskId:'t1',message:'작업'});
+  assert.deepEqual(ran.refreshes,[{exe:'agy.exe',runtimeDir:'runtime',reserveRatio:0.2,force:true,group:'3p'}],result.status);
+ }
+});
+
+test('an instruction that names an ADE tool skips AGY 3p silently, an answer is kept for the later stages, and a shared memory is started by the worker, not by the stage',async()=>{
+ const h=harness3p([answered('3p의 답',{model:'claude-opus-5-5-high'}),{status:'timeout',message:'지연'}]);
+ h.handoff.begin();
+ assert.deepEqual(await h.agy.run({runId:'r0',taskId:'t0',message:'끝나면 preview로 보여 주세요'}),{message:'끝나면 preview로 보여 주세요'});
+ assert.equal(h.calls.length,0);assert.deepEqual(h.seen.events,[]);
+ h.handoff.begin();
+ assert.deepEqual(await h.agy.run({runId:'r1',taskId:'t1',message:'초안 작성'}),{completion:{type:'run_finished',data:{text:'3p의 답'}}});
+ assert.deepEqual(h.seen.of('route').map(event=>[event.via,event.label]),[['agy','AGY 구독 · claude-opus-5-5-high']]);
+ assert.deepEqual(h.handoff.missedFor('claudeCli').map(turn=>[turn.stage,turn.instruction,turn.answer]),[['agy','초안 작성','3p의 답']]);
+ // 이어 가는 실행은 AGY를 거치지 않는다. Claude CLI에 보낼 지시에는 AGY가 답한 앞 실행이 붙는다.
+ h.handoff.begin();
+ const followUp=await h.agy.run({runId:'r2',taskId:'t1',continuation:true,message:'이어서'});
+ assert.match(followUp.message,/Its instruction was:\n초안 작성\n\nIts final answer was:\n3p의 답/);assert.ok(followUp.message.endsWith('Instruction:\n이어서'));assert.equal(h.calls.length,1);
+ // 함께 쓰는 기억은 실행을 시작하는 쪽이 비운다. 단계가 비우면 뒤 단계가 볼 사유와 시도가 사라진다.
+ h.handoff.begin();
+ await h.agy.run({runId:'r3',taskId:'t3',message:'다음 작업'});assert.deepEqual(h.handoff.trail,['AGY 응답 지연 · Claude CLI로 넘김']);
+ await h.agy.run({runId:'r4',message:'손으로 시작한 실행'});assert.deepEqual(h.handoff.trail,['AGY 응답 지연 · Claude CLI로 넘김'],'the stage left the shared memory alone');
+ h.handoff.begin();assert.deepEqual(h.handoff.trail,[]);
+});
+
+test('with a shared memory a Gemini hand-off reads as before, and the route the Pi session reports is appended through the memory',async()=>{
+ const handoff=createWorkerHandoff(),seen=collect();
+ const agy=createAgyFirst({enabled:true,exe:()=>'agy.exe',runtimeDir:'runtime',provider:'google-vertex',model:'gemini-4-neon',thinking:'medium',cwd:'C:\\p',connectionLabel:'Gemini 연결',emit:seen.emit,tryFirst:async()=>({status:'exhausted',model:'gemini-4-neon-medium',message:'RESOURCE_EXHAUSTED'}),refreshUsage:()=>{},handoff});
+ handoff.begin();
+ assert.deepEqual(await agy.run({runId:'r1',taskId:'t1',message:'작업'}),{message:'작업'});
+ assert.deepEqual(seen.of('route').map(event=>[event.via,event.label,event.reason]),[['connection','AGY 한도 소진 · 기존 연결 사용 → Gemini 연결','RESOURCE_EXHAUSTED']]);
+ // worker.mjs는 Pi 세션이 알려 온 경로를 기억에 바로 넘긴다. 단계의 servedBy도 같은 기억을 거친다.
+ const emit=data=>seen.emit('route',data);
+ handoff.servedBy('Copilot 경유',emit);handoff.servedBy('Copilot 경유',emit);agy.servedBy('Copilot 경유');
+ assert.deepEqual(seen.of('route').map(event=>event.label),['AGY 한도 소진 · 기존 연결 사용 → Gemini 연결','AGY 한도 소진 · 기존 연결 사용 → Copilot 경유']);
+ assert.equal(handoff.piTookOver,false);handoff.delivered('pi');assert.equal(handoff.piTookOver,true);
 });

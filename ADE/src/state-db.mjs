@@ -21,6 +21,7 @@ const SCHEMA=`
  CREATE TABLE IF NOT EXISTS workers(id TEXT PRIMARY KEY,project_id TEXT,role TEXT,provider TEXT,model TEXT,status TEXT,external INTEGER,session_file TEXT,native_session_id TEXT,inbox_json TEXT,updated_at TEXT,body_json TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY,store TEXT NOT NULL,owner TEXT NOT NULL,project_id TEXT,native_session_id TEXT,transcript_path TEXT NOT NULL,provider TEXT,cwd TEXT,title TEXT,size INTEGER,mtime REAL,started_at REAL,updated_at REAL);
  CREATE INDEX IF NOT EXISTS conversations_store ON conversations(store,updated_at);
+ CREATE INDEX IF NOT EXISTS conversations_native ON conversations(native_session_id,store);
  CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY,kind TEXT NOT NULL,conversation_id TEXT,project_id TEXT,worker_id TEXT,run_id TEXT,task_id TEXT,parent_id TEXT,purpose TEXT,status TEXT,provider TEXT,model TEXT,thinking_level TEXT,last_response TEXT,error TEXT,started_at TEXT,ended_at TEXT,updated_at TEXT,body_json TEXT NOT NULL);
  CREATE INDEX IF NOT EXISTS runs_list ON runs(kind,started_at);
  CREATE INDEX IF NOT EXISTS runs_project ON runs(project_id,started_at);
@@ -426,6 +427,7 @@ export class StateDb{
  artifactNames({projectId}={}){return projectId?this.sql('SELECT run_id,name FROM artifacts WHERE project_id=? AND run_id IS NOT NULL').all(projectId):this.sql('SELECT run_id,name FROM artifacts WHERE run_id IS NOT NULL').all();}
 
  conversation(id){return this.sql(`SELECT ${conversationColumns} FROM conversations WHERE id=?`).get(id);}
+ conversationsByNativeSessionId(sessionId,{store}={}){return store?this.sql(`SELECT ${conversationColumns} FROM conversations WHERE native_session_id=? AND store=? ORDER BY updated_at DESC`).all(sessionId,store):this.sql(`SELECT ${conversationColumns} FROM conversations WHERE native_session_id=? ORDER BY updated_at DESC`).all(sessionId);}
  conversations({store}={}){return store?this.sql(`SELECT ${conversationColumns} FROM conversations WHERE store=?`).all(store):this.sql(`SELECT ${conversationColumns} FROM conversations`).all();}
  putConversation(conversation){this.put.conversation(conversation);}
  deleteConversation(id){this.sql('DELETE FROM conversations WHERE id=?').run(id);}

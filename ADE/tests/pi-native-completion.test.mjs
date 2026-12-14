@@ -347,3 +347,32 @@ test('/pace exposes actual extension argument choices through native completion 
  }
  assert.equal(calls,0);
 });
+
+test('/model merges duplicate provider connections (e.g. Gemini + Carbon) and hides unconfigured providers (e.g. github-copilot)', async () => {
+  const catalogWithExtra = [
+    {value: 'google-vertex/gemini-4-neon', label: 'Gemini 4 Neon'},
+    {value: 'google-vertex/gemini-4-carbon', label: 'Gemini 4 Carbon'},
+    {value: 'anthropic/claude-opus-5-5', label: 'Claude Opus 5.5'},
+    {value: 'github-copilot/gpt-6-astra', label: 'Copilot GPT'},
+    {value: 'openai-codex/gpt-6-astra', label: 'Codex GPT'},
+  ];
+  const base = new CombinedAutocompleteProvider([
+    {name: 'model', getArgumentCompletions: prefix => catalogWithExtra.filter(m => m.value.includes(prefix))},
+  ], process.cwd());
+  const connections = [
+    {id: 'gemini', label: 'Gemini', provider: 'google-vertex', model: 'gemini-4-neon'},
+    {id: 'claude', label: 'Claude', provider: 'anthropic', model: 'claude-opus-5-5'},
+    {id: 'carbon', label: 'Carbon', provider: 'google-vertex', model: 'gemini-4-carbon'},
+  ];
+  const provider = createNativeArgumentCompletion(base, {connections});
+  const groups = await suggest(provider, '/model');
+  assert.deepEqual(groups.items.map(i => i.label), ['Gemini', 'Claude']);
+  // 후행 중복 연결 id(carbon)는 별칭으로 계속 열 수 있다.
+  const carbonChoices = await suggest(provider, '/model carbon ');
+  assert.equal(carbonChoices.items.length, 2);
+  assert.equal(carbonChoices.items[0].value, 'google-vertex/gemini-4-neon');
+  // 연결 목록이 비어 있으면 Pi가 찾은 공급자를 모두 펼친다.
+  const emptyConnProvider = createNativeArgumentCompletion(base, {connections: []});
+  const emptyGroups = await suggest(emptyConnProvider, '/model');
+  assert.deepEqual(emptyGroups.items.map(i => i.label), ['google-vertex', 'anthropic', 'github-copilot', 'openai-codex']);
+});

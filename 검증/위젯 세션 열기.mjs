@@ -32,8 +32,11 @@ let ade,cdp;
 try{
   fs.mkdirSync(data);fs.cpSync(path.join(repo,'src/bin/Release/net10.0-windows'),app,{recursive:true});
   fs.copyFileSync(path.join(repo,'theme.json'),path.join(root,'theme.json'));
-  ade=await createApp({root,runtime:path.join(root,'ade-runtime'),port:0});
+  const resumeLaunches=[];
+  ade=await createApp({root,runtime:path.join(root,'ade-runtime'),port:0,surfaceOptions:{isAlive:async()=>false,launch:async call=>{resumeLaunches.push(call);}}});
   const project=ade.library.add({name:'위젯 세션 검증',relative:'projects/sample'});
+  ade.store.state.workers.push({id:'test',projectId:project.id,role:'main',provider:'gemini',status:'idle'});
+  ade.store.save();
   const saved=path.join(root,'ade-runtime/pi/test/sessions');fs.mkdirSync(saved,{recursive:true});
   fs.writeFileSync(path.join(saved,'sample.jsonl'),[{type:'session',id:'original-pi-id',cwd:project.path},{type:'message',message:{role:'user',content:'저장된 세션 내용'}}].map(JSON.stringify).join('\n'));
   // Pi 콘솔을 여는 요청은 표시 파일만 남기는 가짜 실행기로 받는다.
@@ -94,6 +97,21 @@ try{
   assert.ok((await send('monitor',null,'home-from-project',null)).ok);
   assert.notEqual((await search()).get('follow'),'off','monitor home leaves the pinned project view');
   assert.ok((await send('pi',null,'explicit-pi',null)).ok);assert.equal(fs.readFileSync(marker,'utf8').trim(),'launch');
+  // pi-resume: Pi 세션 UUID(native_session_id)는 해당 세션으로 -ResumeKey 실행 + 관제 세션 이동.
+  const piResumeOk=await send('pi-resume','original-pi-id','widget-pi-resume-hit');
+  assert.ok(piResumeOk.ok,JSON.stringify(piResumeOk));
+  assert.equal(resumeLaunches.length,1);
+  assert.ok(resumeLaunches[0].args.includes('-ResumeKey'),'Pi task resume launches with -ResumeKey');
+  assert.equal((await search()).get('project'),project.id,'monitor navigates to resumed project');
+  assert.ok((await search()).get('session'),'monitor navigates to resumed conversation key');
+  assert.match((await search()).get('surface')||'',/^resume-/,'monitor URL carries launched surface id');
+  // pi-resume: 비-Pi 세션(Claude 등) UUID는 기존 최신 Pi 대화를 섞지 않고 해당 프로젝트의 새 Pi 세션으로 실행.
+  const piResumeFresh=await send('pi-resume','claude-only-uuid-0001','widget-pi-resume-fresh');
+  assert.ok(piResumeFresh.ok,JSON.stringify(piResumeFresh));
+  assert.equal(resumeLaunches.length,2);
+  assert.ok(!resumeLaunches[1].args.includes('-ResumeKey'),'Non-Pi task falls back to a fresh Pi session without -ResumeKey');
+  assert.equal((await search()).get('project'),project.id,'monitor navigates to project for fresh session');
+  assert.equal((await search()).has('session'),false,'fresh session monitor URL does not open an unrelated session');
   // 위젯은 하나, 관제 창도 하나다.
   assert.deepEqual(await hosts(),[cold.processId]);
   const windows=await ps("Add-Type -AssemblyName UIAutomationClient; $root=[System.Windows.Automation.AutomationElement]::RootElement; $cond=New-Object System.Windows.Automation.PropertyCondition ([System.Windows.Automation.AutomationElement]::ProcessIdProperty),"+cold.processId+"; @($root.FindAll([System.Windows.Automation.TreeScope]::Children,$cond) | Where-Object { $_.Current.Name -like 'ADE Next ·*' }).Count");
@@ -127,6 +145,9 @@ try{
   const deadline=Date.now()+15000;let reloaded=false;
   while(!reloaded&&Date.now()<deadline){reloaded=await pages()[0].evaluate(()=>window.readBeforeRestart!==true).catch(()=>false);if(!reloaded)await new Promise(resolve=>setTimeout(resolve,200));}
   assert.ok(reloaded,'the monitor that was already open is read again from the restarted server');
+  // 구버전 서버(/api/health에 piResumeFresh 없음)는 pi-resume 요청 시 엉뚱한 세션을 열지 않고 안내 오류로 거절한다.
+  const oldServerReject=await send('pi-resume','original-pi-id','old-server-pi-resume');
+  assert.equal(oldServerReject.ok,false);assert.match(oldServerReject.error,/이전 버전/);
   assert.deepEqual(await hosts(),[cold.processId]);
   console.log('PASS: one widget and one monitor window, saved session opens in the reader, the monitor home is kept while showing and restored after a target, room requests are refused, invalid targets are refused, Pi opens only on request, a stopped server is started again when the monitor is asked for.');
 }finally{

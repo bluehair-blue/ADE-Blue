@@ -10,7 +10,7 @@ namespace AdeNext;
 // Taskbar: 작업 표시줄 상시 사용량 위젯 설정(없으면 기본값: 켜짐, 왼쪽, 여백 0).
 sealed record TaskbarSettings(bool Enabled = true, string Position = "left", int Offset = 0);
 
-sealed record WidgetSettings(string? SettingsDir, string RuntimeDir, int Port, string? Font, string? Monitor = null, string? TodoSource = null, IReadOnlyList<UsageRow>? Usage = null, TaskbarSettings? Taskbar = null)
+sealed record WidgetSettings(string? SettingsDir, string RuntimeDir, int Port, string? Font, string? Monitor = null, string? TodoSource = null, IReadOnlyList<UsageRow>? Usage = null, TaskbarSettings? Taskbar = null, string? TodoCloudFolder = null)
 {
     internal const string DefaultFont="Noto Sans KR", FallbackFont="Malgun Gothic";
     internal IReadOnlyList<UsageRow> UsageRows => Usage ?? [];
@@ -33,7 +33,7 @@ sealed record WidgetSettings(string? SettingsDir, string RuntimeDir, int Port, s
         JsonElement? Field(JsonElement parent,string name) => parent.ValueKind==JsonValueKind.Object&&parent.TryGetProperty(name,out var value)&&Filled(value)?value:null;
         var runtime=Env("ADE_RUNTIME_DIR")??Field(settings,"runtimeDir")?.ToString()??"runtime";
         var port=Env("ADE_PORT") is { } envPort ? ParsePort(envPort,"ADE_PORT") : Field(settings,"port") is { } filePort ? ParsePort(filePort.ToString(),"settings.json port") : 47950;
-        string? font=null,monitor=null,todo=null;List<UsageRow>? rows=null;TaskbarSettings? taskbar=null;
+        string? font=null,monitor=null,todo=null,todoCloudFolder=null;List<UsageRow>? rows=null;TaskbarSettings? taskbar=null;
         if(Field(settings,"widget") is { } widget){
             if(widget.ValueKind!=JsonValueKind.Object)throw new InvalidDataException("settings.json widget: 객체여야 합니다.");
             if(Field(widget,"font") is { } fontValue){
@@ -56,6 +56,10 @@ sealed record WidgetSettings(string? SettingsDir, string RuntimeDir, int Port, s
                 if(Field(todoValue,"source") is { } source){
                     if(source.ValueKind!=JsonValueKind.String||string.IsNullOrWhiteSpace(source.GetString()))throw new InvalidDataException("settings.json widget.todo.source: 파일 경로 글자여야 합니다.");
                     todo=ExpandPath(root,source.GetString()!.Trim(),env);
+                }
+                if(Field(todoValue,"cloudFolder") is { } cloud){
+                    if(cloud.ValueKind!=JsonValueKind.String||string.IsNullOrWhiteSpace(cloud.GetString()))throw new InvalidDataException("settings.json widget.todo.cloudFolder: 폴더 경로 글자여야 합니다.");
+                    todoCloudFolder=ExpandPath(root,cloud.GetString()!.Trim(),env);
                 }
             }
             if(Field(widget,"usage") is { } usageValue){
@@ -93,7 +97,7 @@ sealed record WidgetSettings(string? SettingsDir, string RuntimeDir, int Port, s
                 taskbar=new(enabled,position,offset);
             }
         }
-        return new(dir,ExpandPath(root,runtime,env),port,font,monitor,todo,rows is { Count: >0 } ? rows : null,taskbar);
+        return new(dir,ExpandPath(root,runtime,env),port,font,monitor,todo,rows is { Count: >0 } ? rows : null,taskbar,todoCloudFolder);
     }
 
     // Node의 filled와 같다: null과 빈 글자만 빈 값이다.

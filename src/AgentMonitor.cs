@@ -114,6 +114,8 @@ sealed partial class AgentMonitor : Form
     string loadedUiRevision="", pendingUiRevision="";
     // routedToTarget: 위젯이 마지막으로 보인 것이 프로젝트나 세션을 지정한 화면인 상태.
     bool browserReady, pendingPiSurface, routedToTarget;
+    internal bool suppressActivation;
+    protected override bool ShowWithoutActivation => suppressActivation;
     internal AgentMonitor(string root)
     {
         this.root = root;
@@ -312,6 +314,7 @@ sealed partial class Widget
     readonly SemaphoreSlim routeGate=new(1);
     readonly Dictionary<string,(MonitorRequest Request,MonitorAck Ack)> recent=new();
     readonly Queue<string> recentOrder=new();
+    bool taskLaunchBusy;
 
     internal void InitializeMonitor()
     {
@@ -323,16 +326,32 @@ sealed partial class Widget
         };
         FormClosed+=(_,_)=>{monitorLifetime.Cancel();UnregisterHotKey(Handle,MonitorHotKey);agentMonitor?.Dispose();};
     }
-    AgentMonitor ShowMonitor()
+    AgentMonitor ShowMonitor(bool activate=true)
     {
         if(agentMonitor is null || agentMonitor.IsDisposed)agentMonitor=new(root);
-        agentMonitor.Show();if(agentMonitor.WindowState==FormWindowState.Minimized)agentMonitor.WindowState=FormWindowState.Normal;
+        if(activate){
+            agentMonitor.Show();if(agentMonitor.WindowState==FormWindowState.Minimized)agentMonitor.WindowState=FormWindowState.Normal;
+        }else{
+            if(!agentMonitor.Visible){
+                // WinForms Form.Show()는 Maximized 상태에서 ShowWithoutActivation을 무시하고 SW_SHOWMAXIMIZED로 활성화한다.
+                // 작업 영역 크기의 Normal 상태로 비활성 표시해 Windows Terminal 전경 포커스를 빼앗지 않는다.
+                if(agentMonitor.WindowState==FormWindowState.Maximized){
+                    agentMonitor.StartPosition=FormStartPosition.Manual;
+                    agentMonitor.WindowState=FormWindowState.Normal;
+                    agentMonitor.Bounds=WidgetScreen.Pick(monitorChoice).WorkArea;
+                }
+                agentMonitor.suppressActivation=true;
+                try{agentMonitor.Show();}finally{agentMonitor.suppressActivation=false;}
+            }
+            if(agentMonitor.WindowState==FormWindowState.Minimized)Native.ShowWindow(agentMonitor.Handle,4);
+        }
         // A monitor that was unplugged or a remote session can leave the restored window outside every screen.
         if(agentMonitor.WindowState==FormWindowState.Normal&&!Screen.AllScreens.Any(screen=>MonitorIsReachable(screen.WorkingArea,agentMonitor.Bounds))){
             var area=WidgetScreen.Pick(monitorChoice).WorkArea;var size=new Size(Math.Min(agentMonitor.Width,area.Width),Math.Min(agentMonitor.Height,area.Height));
             agentMonitor.Bounds=new(area.Left+(area.Width-size.Width)/2,area.Top+(area.Height-size.Height)/2,size.Width,size.Height);
         }
-        agentMonitor.Activate();return agentMonitor;
+        if(activate)agentMonitor.Activate();
+        return agentMonitor;
     }
     // Reachable means enough of the title area is on a screen to grab and move the window.
     internal static bool MonitorIsReachable(Rectangle workArea,Rectangle window)
@@ -349,18 +368,43 @@ sealed partial class Widget
             if(recent.TryGetValue(request.RequestId,out var previous))
                 return previous.Request==request?previous.Ack:new(request.RequestId,false,"같은 요청 ID에 다른 대상이 지정되었습니다.",Environment.ProcessId);
             MonitorAck ack;
-            var monitor=ShowMonitor();
+            var activateMonitor=request.TargetType!="pi-resume";
+            var monitor=ShowMonitor(activate:activateMonitor);
             try{await monitor.RouteAsync(request);if(request.TargetType=="session")RememberTarget(request,monitor.TargetTitle);ack=new(request.RequestId,true,null,Environment.ProcessId);}
-            catch(Exception e){monitor.ShowNotice(e.Message);ack=new(request.RequestId,false,e.Message,Environment.ProcessId);}
+            catch(Exception e){if(!activateMonitor)monitor.Activate();monitor.ShowNotice(e.Message);ack=new(request.RequestId,false,e.Message,Environment.ProcessId);}
             recent.Add(request.RequestId,(request,ack));recentOrder.Enqueue(request.RequestId);
             if(recentOrder.Count>256)recent.Remove(recentOrder.Dequeue());
             return ack;
         }finally{routeGate.Release();}
     }
+    void TriggerStartWork(bool useSelection)
+    {
+        if(useSelection&&selectedAction is { } item)OpenTaskPiSession(item);
+        else OpenMonitor("pi");
+    }
     async void OpenMonitor(string type="monitor",string? project=null,string? session=null)
     {
         try{await Program.Pipe!.SendAsync(new(type,project,session,Guid.NewGuid().ToString("N")));}
         catch(Exception e){ShowMonitor().ShowNotice(e.Message);}
+    }
+    async void OpenTaskPiSession(ActionItem item)
+    {
+        if(preview||taskLaunchBusy)return;
+        taskLaunchBusy=true;
+        try{
+            var integration=AdeIntegration.Read(root)??throw new InvalidOperationException("ADE 연결 설정을 확인하세요.");
+            using var http=new HttpClient{Timeout=TimeSpan.FromSeconds(5)};
+            await AgentMonitor.EnsureService(http,integration.Target());
+            string? project=null;
+            if(item.ProjectPath is { } folder)
+                project=AdeIntegration.FindProject(await http.GetStringAsync(integration.Target().Address+"/api/state"),folder);
+            var threadId=string.IsNullOrWhiteSpace(item.ThreadId)?null:item.ThreadId.Trim();
+            if(project is null&&threadId is null)
+                throw new InvalidOperationException(item.ProjectPath is null?"이 할 일에는 연결된 프로젝트나 Pi 세션이 없습니다.":"ADE에 등록된 프로젝트를 찾을 수 없습니다.");
+            // 위젯 내부 호출은 60초 파이프 제한을 거치지 않고 Dispatch(routeGate)를 직접 호출한다.
+            await Dispatch(new("pi-resume",project,threadId,Guid.NewGuid().ToString("N")));
+        }catch(Exception e){ShowMonitor().ShowNotice(e.Message);}
+        finally{taskLaunchBusy=false;}
     }
     async void OpenProjectMonitor(ActionItem item)
     {

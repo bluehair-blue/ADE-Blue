@@ -9,7 +9,7 @@ import {applyCopilotFirst,copilotFailure,quotaFile,routeLabel,signForeignCalls,C
 import {SharedCredentialStore,createRuntime} from '../src/model-runtime.mjs';
 
 const tempRuntime=t=>{const dir=fs.mkdtempSync(path.join(os.tmpdir(),'ade-copilot-route-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));return dir;};
-const login=(models=['claude-opus-5.5','gpt-6-astra','gemini-4-argon'])=>({type:'oauth',refresh:'fake-github-token',access:'tid=fake;proxy-ep=proxy.individual.githubcopilot.com',expires:Date.now()+3600_000,availableModelIds:models});
+const login=(models=['claude-opus-5.5','gpt-6-astra','gemini-4-neon'])=>({type:'oauth',refresh:'fake-github-token',access:'tid=fake;proxy-ep=proxy.individual.githubcopilot.com',expires:Date.now()+3600_000,availableModelIds:models});
 const message=(model,extra={})=>({role:'assistant',content:[],api:model.api,provider:model.provider,model:model.id,usage:{},stopReason:'stop',timestamp:Date.now(),...extra});
 const answer=model=>{const stream=createAssistantMessageEventStream();queueMicrotask(()=>{stream.push({type:'start',partial:message(model)});stream.push({type:'text_delta',delta:'ok'});stream.push({type:'done',reason:'stop',message:message(model)});stream.end();});return stream;};
 const failure=(model,errorMessage)=>{const stream=createAssistantMessageEventStream();queueMicrotask(()=>{stream.push({type:'start',partial:message(model)});stream.push({type:'error',reason:'error',error:message(model,{stopReason:'error',errorMessage})});stream.end();});return stream;};
@@ -35,8 +35,8 @@ async function scripted(t,{signedIn=login(),reply=answer,nativeReady,silenceMs}=
 }
 
 test('a GPT, Claude or Gemini model goes out through Copilot when the account has the same model',async t=>{
- const {runtime,sent,routes,model}=await scripted(t,{signedIn:login(['claude-opus-5.5','gpt-6-astra','gemini-4-argon','gemini-4-carbon','claude-fable-5.2'])});
- for(const [provider,id,copilotId] of [['anthropic','claude-opus-5-5','claude-opus-5.5'],['openai-codex','gpt-6-astra','gpt-6-astra'],['google-vertex','gemini-4-argon','gemini-4-argon'],['google-vertex','gemini-4-carbon','gemini-4-carbon'],['anthropic','claude-fable-5-2','claude-fable-5.2']]){
+ const {runtime,sent,routes,model}=await scripted(t,{signedIn:login(['claude-opus-5.5','gpt-6-astra','gemini-4-neon','gemini-4-carbon','claude-fable-5.2'])});
+ for(const [provider,id,copilotId] of [['anthropic','claude-opus-5-5','claude-opus-5.5'],['openai-codex','gpt-6-astra','gpt-6-astra'],['google-vertex','gemini-4-neon','gemini-4-neon'],['google-vertex','gemini-4-carbon','gemini-4-carbon'],['anthropic','claude-fable-5-2','claude-fable-5.2']]){
   const result=await runtime.streamSimple(model(provider,id),{messages:[]},{}).result();
   assert.deepEqual([sent.at(-1).provider,sent.at(-1).id,result.provider],['github-copilot',copilotId,'github-copilot'],id);
  }
@@ -61,6 +61,11 @@ test('requests stay on the chosen connection without a login, for a model the ac
  await some.runtime.streamSimple(some.model('github-copilot','grok-4.7'),{messages:[]},{}).result();
  assert.deepEqual(some.sent.map(call=>call.provider+'/'+call.id),['anthropic/claude-opus-5-5','google-vertex/'+only.id,'github-copilot/grok-4.7']);
  assert.deepEqual(some.routes,[]);
+ // 계정 목록에 있어도 Pi의 Copilot 목록에 정의가 없으면 보낼 수 없다(Pi 1.9.1이 계정에 남은 gemini-4-argon을 뺀 경우).
+ const listed=await scripted(t,{signedIn:login([only.id])});
+ await listed.runtime.streamSimple(listed.model('google-vertex',only.id),{messages:[]},{}).result();
+ assert.deepEqual(listed.sent.map(call=>call.provider+'/'+call.id),['google-vertex/'+only.id]);
+ assert.deepEqual(listed.routes,[]);
 });
 
 test('request options made for the chosen model are narrowed to what the Copilot model takes',async t=>{
@@ -110,7 +115,7 @@ test('a second runtime sharing the runtime folder also skips Copilot after the a
 test('when Copilot answers 429, the same request goes to the chosen connection and Copilot is tried again five minutes later',async t=>{
  const limited='429 Sorry, you have been rate-limited. Please wait a moment before trying again.';
  const {runtime,sent,routes,root,model,advance}=await scripted(t,{reply:model=>model.provider==='github-copilot'?failure(model,limited):answer(model)});
- const gemini=model('google-vertex','gemini-4-argon'),result=await runtime.streamSimple(gemini,{messages:[]},{}).result();
+ const gemini=model('google-vertex','gemini-4-neon'),result=await runtime.streamSimple(gemini,{messages:[]},{}).result();
  assert.equal(result.provider,'google-vertex');assert.deepEqual(sent.map(call=>call.provider),['github-copilot','google-vertex']);
  const saved=JSON.parse(fs.readFileSync(quotaFile(root),'utf8'));assert.equal(saved.reason,'copilot_rate_limited');assert.equal(routes.at(-1).reason,'copilot_rate_limited');
  assert.match(routeLabel(routes.at(-1)),/^Copilot 요청 제한 · 기존 연결 사용 · .+에 다시 확인$/);
@@ -122,12 +127,12 @@ test('when Copilot answers 429, the same request goes to the chosen connection a
 test('a cancelled request or a Copilot error that is not an outage is passed on as it is, with no switch',async t=>{
  for(const text of ['400 Bad Request: model not supported','401: {"message":"unauthorized: token expired"}']){
   const {runtime,sent,root,model}=await scripted(t,{reply:model=>failure(model,text)});
-  const result=await runtime.streamSimple(model('google-vertex','gemini-4-argon'),{messages:[]},{}).result();
+  const result=await runtime.streamSimple(model('google-vertex','gemini-4-neon'),{messages:[]},{}).result();
   assert.equal(result.errorMessage,text);assert.deepEqual(sent.map(call=>call.provider),['github-copilot'],text);assert.ok(!fs.existsSync(quotaFile(root)),text);
  }
  // 취소는 오류 글이 장애처럼 보여도 넘기지 않고, 실패로 세지도 않는다. 뒤이은 장애는 그 요청만 넘긴다.
  const {runtime,sent,routes,model}=await scripted(t,{reply:(model,count)=>!viaCopilot(model)?answer(model):count===1?play(model,[failed(model,'Connection error.: This operation was aborted','aborted')]):failure(model,TIMEOUT_524)});
- const gemini=model('google-vertex','gemini-4-argon');
+ const gemini=model('google-vertex','gemini-4-neon');
  assert.equal((await runtime.streamSimple(gemini,{messages:[]},{sessionId:'s1'}).result()).stopReason,'aborted');assert.deepEqual(sent.map(call=>call.provider),['github-copilot']);
  assert.equal((await runtime.streamSimple(gemini,{messages:[]},{sessionId:'s1'}).result()).provider,'google-vertex');assert.equal(routes.at(-1).sessionFixed,undefined);
 });
@@ -136,7 +141,7 @@ test('when Copilot or the gateway in front of it fails with a 5xx or drops the c
  for(const text of [TIMEOUT_524,'503 Service Unavailable','500: {"message":"Internal error"}','github-copilot API error (502): 502 <html><body><h1>502 Bad Gateway</h1></body></html>','504 status code (no body)','520 <html>error code: 520</html>','Connection error.: fetch failed','Request timed out.: This operation was aborted (20)','terminated: other side closed (UND_ERR_SOCKET)']){
   assert.equal(copilotFailure(text),'unavailable',text);
   const {runtime,sent,routes,root,model}=await scripted(t,{reply:(model,count)=>viaCopilot(model)&&count===1?failure(model,text):answer(model)});
-  const gemini=model('google-vertex','gemini-4-argon'),events=await collect(runtime.streamSimple(gemini,{messages:[]},{sessionId:'s1'}));
+  const gemini=model('google-vertex','gemini-4-neon'),events=await collect(runtime.streamSimple(gemini,{messages:[]},{sessionId:'s1'}));
   assert.deepEqual(events.map(event=>event.type),['start','text_delta','done'],text);assert.equal(events.at(-1).message.provider,'google-vertex',text);
   assert.equal(routes.at(-1).reason,'copilot_unavailable');assert.equal(routeLabel(routes.at(-1)),'Copilot 서버 오류 · 이 요청만 기존 연결 사용');
   assert.ok(!fs.existsSync(quotaFile(root)),'an outage is not recorded as a block');
@@ -159,34 +164,34 @@ test('reasoning is held back until the answer starts, so a stream that ends empt
  // 본문 없이 도구 호출로 시작하거나 추론 뒤 바로 끝나는 응답도 Copilot의 것으로 그대로 나간다.
  for(const tail of [[{type:'toolcall_start',contentIndex:1},{type:'toolcall_end',contentIndex:1},{type:'done',reason:'toolUse'}],[{type:'done',reason:'stop'}]]){
   const tools=await scripted(t,{reply:model=>play(model,[...thinking(model),...tail.map(event=>event.type==='done'?{...event,message:message(model)}:event)])});
-  const events=await collect(tools.runtime.streamSimple(tools.model('google-vertex','gemini-4-argon'),{messages:[]},{}));
+  const events=await collect(tools.runtime.streamSimple(tools.model('google-vertex','gemini-4-neon'),{messages:[]},{}));
   assert.deepEqual(events.map(event=>event.type),['start','thinking_start','thinking_delta','thinking_end',...tail.map(event=>event.type)]);assert.deepEqual(tools.sent.map(call=>call.provider),['github-copilot']);assert.equal(tools.routes.at(-1).via,'github-copilot');
  }
 });
 
 test('when Copilot sends nothing for the silence limit before an answer starts, its request is cut and the chosen connection answers',async t=>{
  const signals=[],{runtime,sent,routes,model}=await scripted(t,{silenceMs:40,reply:(model,_count,options)=>{if(!viaCopilot(model))return answer(model);signals.push(options.signal);return silent(model,options);}});
- const result=await runtime.streamSimple(model('google-vertex','gemini-4-argon'),{messages:[]},{sessionId:'s1'}).result();
+ const result=await runtime.streamSimple(model('google-vertex','gemini-4-neon'),{messages:[]},{sessionId:'s1'}).result();
  assert.equal(result.provider,'google-vertex');assert.equal(result.errorMessage,undefined);assert.equal(signals[0].aborted,true,'the Copilot request is cancelled');
  assert.equal(routes.at(-1).reason,'copilot_slow');assert.equal(routeLabel(routes.at(-1)),'Copilot 응답 지연 · 이 요청만 기존 연결 사용');
  assert.deepEqual(sent.map(call=>call.provider),['github-copilot','google-vertex']);
  // 넘길 곳이 준비되지 않은 요청은 끊지 않고 Copilot의 답을 기다린다.
  const waiting=await scripted(t,{silenceMs:40,nativeReady:async()=>false,reply:(model,_count,options)=>silent(model,options,160)});
- const late=await waiting.runtime.streamSimple(waiting.model('github-copilot','gemini-4-argon'),{messages:[]},{}).result();
+ const late=await waiting.runtime.streamSimple(waiting.model('github-copilot','gemini-4-neon'),{messages:[]},{}).result();
  assert.equal(late.provider,'github-copilot');assert.equal(late.stopReason,'stop');assert.deepEqual(waiting.sent.map(call=>call.provider),['github-copilot']);
  // 넘길 수 있는지 확인하는 사이에 Copilot이 답하기 시작하면 끊지 않고 그 답을 따른다.
  const racing=await scripted(t,{silenceMs:40,nativeReady:async()=>{await new Promise(resolve=>setTimeout(resolve,120));return true;},reply:(model,_count,options)=>viaCopilot(model)?silent(model,options,80):answer(model)});
- assert.equal((await racing.runtime.streamSimple(racing.model('github-copilot','gemini-4-argon'),{messages:[]},{}).result()).provider,'github-copilot');assert.deepEqual(racing.sent.map(call=>call.provider),['github-copilot']);
+ assert.equal((await racing.runtime.streamSimple(racing.model('github-copilot','gemini-4-neon'),{messages:[]},{}).result()).provider,'github-copilot');assert.deepEqual(racing.sent.map(call=>call.provider),['github-copilot']);
  // 호출자가 취소하면 넘기지 않고 취소로 끝난다.
  const stop=new AbortController(),cancelling=await scripted(t,{silenceMs:200,reply:(model,_count,options)=>viaCopilot(model)?silent(model,options):answer(model)});
- const pending=cancelling.runtime.streamSimple(cancelling.model('google-vertex','gemini-4-argon'),{messages:[]},{signal:stop.signal}).result();
+ const pending=cancelling.runtime.streamSimple(cancelling.model('google-vertex','gemini-4-neon'),{messages:[]},{signal:stop.signal}).result();
  setTimeout(()=>stop.abort(),30);
  assert.equal((await pending).stopReason,'aborted');assert.deepEqual(cancelling.sent.map(call=>call.provider),['github-copilot']);
 });
 
 test('after one switch the next request tries Copilot again, and a second failure in a row keeps that session on the chosen connection',async t=>{
  // Copilot의 답을 요청 순서대로 정한다. 원래 연결은 늘 답한다.
- const session=async(script,options={})=>{let turn=0;const out=await scripted(t,{...options,reply:(model,_count,sent)=>viaCopilot(model)?script[turn++](model,sent):answer(model)});const gemini=out.model('google-vertex','gemini-4-argon');return {...out,ask:(sessionId='s1')=>out.runtime.streamSimple(gemini,{messages:[]},{sessionId}).result()};};
+ const session=async(script,options={})=>{let turn=0;const out=await scripted(t,{...options,reply:(model,_count,sent)=>viaCopilot(model)?script[turn++](model,sent):answer(model)});const gemini=out.model('google-vertex','gemini-4-neon');return {...out,ask:(sessionId='s1')=>out.runtime.streamSimple(gemini,{messages:[]},{sessionId}).result()};};
  const down=model=>failure(model,TIMEOUT_524),refused=model=>failure(model,'400 Bad Request: model not supported');
  // 한 번 넘긴 뒤 Copilot이 답하면 처음 상태로 돌아간다. 그 뒤의 실패는 다시 '한 번'이다.
  const recovered=await session([down,answer,down,answer]);
@@ -271,8 +276,10 @@ test('the error text Pi builds from a Copilot HTTP reply is read as used-up allo
  try{
   // 세 모델은 Copilot에서 서로 다른 API(Responses, Messages, Chat Completions)로 나가고 오류 문장도 각 SDK가 만든다.
   const same=id=>id.toLowerCase().replaceAll('.','-');
+  // Pi 1.9.1의 내장 목록에는 Copilot에만 있는 Chat Completions 모델이 없어(kimi-k3가 빠졌다) Copilot의 Gemini 정의를 그 이름으로 빌린다.
+  const copilotModel=id=>id==='kimi-k3'?{...runtime.getModel('copilot','gemini-4-neon'),id,name:id}:runtime.getModel('copilot',id);
   for(const id of ids)assert.ok(!['openai-codex','anthropic','google-vertex'].some(provider=>runtime.modelRuntime.getModels(provider).some(model=>same(model.id)===same(id))),id+' must have no other connection');
-  assert.deepEqual(ids.map(id=>runtime.getModel('copilot',id).api),['openai-responses','anthropic-messages','openai-completions']);
+  assert.deepEqual(ids.map(id=>copilotModel(id).api),['openai-responses','anthropic-messages','openai-completions']);
   for(const id of ids)for(const [status,body,expected] of [
    [402,{error:{message:'You have exceeded your premium request allowance.',code:'quota_exceeded'}},'exhausted'],
    [402,{error:{message:'Payment Required'}},'exhausted'],
@@ -284,7 +291,7 @@ test('the error text Pi builds from a Copilot HTTP reply is read as used-up allo
    [400,{error:{message:'Bad request (was 413 upstream)'}},null],
   ]){
    reply={status,body};
-   const result=await runtime.modelRuntime.streamSimple(runtime.getModel('copilot',id),{messages:[{role:'user',content:'hi',timestamp:Date.now()}]},{maxRetries:0}).result();
+   const result=await runtime.modelRuntime.streamSimple(copilotModel(id),{messages:[{role:'user',content:'hi',timestamp:Date.now()}]},{maxRetries:0}).result();
    assert.equal(result.stopReason,'error');assert.equal(copilotFailure(result.errorMessage),expected,`${id} ${status}: ${result.errorMessage}`);
   }
  }finally{runtime.close();}
@@ -293,16 +300,16 @@ test('the error text Pi builds from a Copilot HTTP reply is read as used-up allo
 test('with a saved login the real runtime sends a Gemini request to the Copilot endpoint, without the Vertex-only setting',async t=>{
  const root=tempRuntime(t),realFetch=globalThis.fetch,requests=[];t.after(()=>{globalThis.fetch=realFetch;});
  await new SharedCredentialStore({runtimeDir:root}).modify('github-copilot',async()=>login());
- const sse=['{"id":"c1","object":"chat.completion.chunk","created":1,"model":"gemini-4-argon","choices":[{"index":0,"delta":{"role":"assistant","content":"copilot says hi"},"finish_reason":null}]}','{"id":"c1","object":"chat.completion.chunk","created":1,"model":"gemini-4-argon","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":3,"total_tokens":6}}','[DONE]'].map(line=>'data: '+line+'\n\n').join('');
+ const sse=['{"id":"c1","object":"chat.completion.chunk","created":1,"model":"gemini-4-neon","choices":[{"index":0,"delta":{"role":"assistant","content":"copilot says hi"},"finish_reason":null}]}','{"id":"c1","object":"chat.completion.chunk","created":1,"model":"gemini-4-neon","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":3,"total_tokens":6}}','[DONE]'].map(line=>'data: '+line+'\n\n').join('');
  // 대본에 없는 주소는 실패시켜 실제 서비스로 나가는 요청이 없음을 보장한다.
  globalThis.fetch=async(input,init={})=>{const url=String(input?.url??input);if(!url.startsWith('https://api.individual.githubcopilot.com/'))throw Error('unexpected request: '+url);requests.push({url,authorization:new Headers(init.headers??input.headers).get('authorization'),body:JSON.parse(init.body??await input.text())});return new Response(sse,{status:200,headers:{'content-type':'text/event-stream'}});};
  const runtime=await createRuntime({runtimeDir:root}),routes=[];
  try{
-  const result=await runtime.modelRuntime.streamSimple(runtime.getModel('gemini','gemini-4-argon'),{messages:[{role:'user',content:'hi',timestamp:Date.now()}]},{maxRetries:0}).result();
+  const result=await runtime.modelRuntime.streamSimple(runtime.getModel('gemini','gemini-4-neon'),{messages:[{role:'user',content:'hi',timestamp:Date.now()}]},{maxRetries:0}).result();
   assert.equal(result.stopReason,'stop',result.errorMessage);
   assert.equal(result.content.find(part=>part.type==='text')?.text,'copilot says hi');assert.equal(result.provider,'github-copilot');
  }finally{runtime.close();}
- assert.equal(requests.length,1);assert.equal(requests[0].body.model,'gemini-4-argon');assert.equal(requests[0].body.config,undefined);
+ assert.equal(requests.length,1);assert.equal(requests[0].body.model,'gemini-4-neon');assert.equal(requests[0].body.config,undefined);
  assert.equal(requests[0].authorization,'Bearer '+login().access,'the request carries the Copilot login, not the Google credential');
 });
 
@@ -310,7 +317,7 @@ const picture=chars=>({role:'user',content:[{type:'text',text:'이 그림을 봐
 
 test('when Copilot answers 413, the same request goes to the chosen connection and the next request tries Copilot again',async t=>{
  const {runtime,sent,routes,root,model}=await scripted(t,{reply:(model,count)=>model.provider==='github-copilot'&&count===1?failure(model,'413 Request Entity Too Large\n'):answer(model)});
- const gemini=model('google-vertex','gemini-4-argon'),result=await runtime.streamSimple(gemini,{messages:[]},{}).result();
+ const gemini=model('google-vertex','gemini-4-neon'),result=await runtime.streamSimple(gemini,{messages:[]},{}).result();
  assert.equal(result.provider,'google-vertex');assert.deepEqual(sent.map(call=>call.provider),['github-copilot','google-vertex']);
  assert.equal(routes.at(-1).reason,'copilot_body_limit');assert.equal(routeLabel(routes.at(-1)),'Copilot 본문 한도 · 이 요청만 기존 연결 사용');
  assert.ok(!fs.existsSync(quotaFile(root)),'the size of one request must not keep later requests off Copilot');
@@ -319,7 +326,7 @@ test('when Copilot answers 413, the same request goes to the chosen connection a
 
 test('a request carrying more image data than Copilot is known to take skips Copilot, and an ordinary batch of images does not',async t=>{
  const {runtime,sent,routes,model}=await scripted(t);
- const gemini=model('google-vertex','gemini-4-argon');
+ const gemini=model('google-vertex','gemini-4-neon');
  await runtime.streamSimple(gemini,{messages:[picture(COPILOT_IMAGE_CHARS)]},{}).result();assert.deepEqual(sent.map(call=>call.provider),['github-copilot']);
  await runtime.streamSimple(gemini,{messages:[picture(COPILOT_IMAGE_CHARS+1)]},{}).result();assert.deepEqual(sent.slice(1).map(call=>call.provider),['google-vertex']);
  assert.deepEqual([routes.at(-1).via,routes.at(-1).reason],['google-vertex','copilot_body_limit']);
@@ -346,10 +353,10 @@ test('a large body is accepted only where the request can reach Vertex or Anthro
  assert.equal(await accepts('github-copilot','grok-4.7'),false,'a Copilot-only model has nowhere else to go');
  assert.equal(await accepts('github-copilot','gemini-4-carbon',{messages:[{role:'user',content:'가'.repeat(2_000_000),timestamp:1}]}),false,'the conversation must fit the other window');
  const unready=await scripted(t,{nativeReady:async()=>false});
- assert.equal(await unready.route.acceptsLargeBody(unready.model('github-copilot','gemini-4-argon'),small),false);
- assert.equal(await unready.route.acceptsLargeBody(unready.model('google-vertex','gemini-4-argon'),small),true,'a model picked from its own family always has that connection');
+ assert.equal(await unready.route.acceptsLargeBody(unready.model('github-copilot','gemini-4-neon'),small),false);
+ assert.equal(await unready.route.acceptsLargeBody(unready.model('google-vertex','gemini-4-neon'),small),true,'a model picked from its own family always has that connection');
  const signedOut=await scripted(t,{signedIn:null});
- assert.equal(await signedOut.route.acceptsLargeBody(signedOut.model('google-vertex','gemini-4-argon'),small),true);
+ assert.equal(await signedOut.route.acceptsLargeBody(signedOut.model('google-vertex','gemini-4-neon'),small),true);
 });
 
 test('a request that reaches Vertex gets a signature on tool calls another connection made, and only there',async t=>{
@@ -359,12 +366,12 @@ test('a request that reaches Vertex gets a signature on tool calls another conne
  assert.equal(signed.contents[2].parts[0].thoughtSignature,'c2lnbmVk','a signature Vertex itself issued stays');
  // 원래 연결로 넘긴 요청과 처음부터 Vertex로 가는 요청에는 붙이고, Copilot으로 가는 요청과 다른 공급자에는 붙이지 않는다.
  const seen=[],reply=(model,_count,options)=>{const body=payload();seen.push([model.provider,options.onPayload?.(body,model)===undefined&&body.contents[1].parts[1].thoughtSignature]);return model.provider==='github-copilot'&&seen.length===1?failure(model,'413 Request Entity Too Large\n'):answer(model);};
- const root=tempRuntime(t),real=await createRuntime({runtimeDir:root});t.after(()=>real.close());let count=0,signedIn=login(['gemini-4-argon','gpt-6-astra']);
+ const root=tempRuntime(t),real=await createRuntime({runtimeDir:root});t.after(()=>real.close());let count=0,signedIn=login(['gemini-4-neon','gpt-6-astra']);
  const runtime={getModels:provider=>real.modelRuntime.getModels(provider),streamSimple(model,context,options){return reply(model,++count,options);}};
  applyCopilotFirst(runtime,{readLogin:()=>signedIn,runtimeDir:root});
- await runtime.streamSimple(real.modelRuntime.getModel('google-vertex','gemini-4-argon'),{messages:[]},{}).result();
+ await runtime.streamSimple(real.modelRuntime.getModel('google-vertex','gemini-4-neon'),{messages:[]},{}).result();
  await runtime.streamSimple(real.modelRuntime.getModel('openai-codex','gpt-6-astra'),{messages:[]},{}).result();
- signedIn=null;await runtime.streamSimple(real.modelRuntime.getModel('google-vertex','gemini-4-argon'),{messages:[]},{}).result();
+ signedIn=null;await runtime.streamSimple(real.modelRuntime.getModel('google-vertex','gemini-4-neon'),{messages:[]},{}).result();
  assert.deepEqual(seen,[['github-copilot',undefined],['google-vertex','context_engineering_is_the_way_to_go'],['github-copilot',undefined],['google-vertex','context_engineering_is_the_way_to_go']]);
 });
 

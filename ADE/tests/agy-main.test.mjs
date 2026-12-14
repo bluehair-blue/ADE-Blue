@@ -865,3 +865,342 @@ test('installAgyMain persists AGY sessionId, resumes cleanly across restarts, ap
   branchEntries.pop();
   assert.equal(findResumableAgySession(fourth.session, { cwd: runtimeDir, promptHash, priorMessages: priorMsgs }), null);
 });
+
+test('createAgyAcpClient.cancelPrompt preserves session on timely cancelled reply and closes on grace timeout', async () => {
+  const cwd = import.meta.dirname;
+  let mode = 'graceful';
+  const sent = [];
+  const spawnImpl = () => {
+    const child = Object.assign(new EventEmitter(), {
+      pid: 4242, stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+      kill() { queueMicrotask(() => child.emit('close', 0)); },
+    });
+    let buf = '', promptReqId = null;
+    child.stdin.setEncoding('utf8');
+    child.stdin.on('data', chunk => {
+      buf += chunk;
+      const lines = buf.split('\n');
+      buf = lines.pop();
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const msg = JSON.parse(line);
+        sent.push(msg);
+        if (msg.method === 'initialize') {
+          child.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }) + '\n');
+        } else if (msg.method === 'session/new') {
+          child.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'sess-cancel', configOptions: [] } }) + '\n');
+        } else if (msg.method === 'session/set_config_option') {
+          child.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }) + '\n');
+        } else if (msg.method === 'session/prompt') {
+          promptReqId = msg.id;
+        } else if (msg.method === 'session/cancel' && mode === 'graceful' && promptReqId !== null) {
+          const id = promptReqId; promptReqId = null;
+          child.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result: { stopReason: 'cancelled' } }) + '\n');
+        }
+      }
+    });
+    return child;
+  };
+
+  // 1) graceMs 내 정상 cancelled 응답 → client.running 유지
+  const c1 = createAgyAcpClient({ exe: 'agy.exe', cwd, spawnImpl, exitWaitMs: 50 });
+  const p1 = c1.prompt({ promptBlocks: [{ type: 'text', text: 'long inference' }], model: 'gemini-4-neon', thinkingLevel: 'high' });
+  await new Promise(r => setTimeout(r, 20));
+  const cancelRes1 = await c1.cancelPrompt({ graceMs: 500 });
+  const promptRes1 = await p1;
+  assert.equal(cancelRes1.settled, true);
+  assert.equal(cancelRes1.closed, false);
+  assert.equal(promptRes1.stopReason, 'cancelled');
+  assert.equal(c1.running, true);
+  await c1.close();
+
+  // 2) graceMs 초과 시 close() 호출 후 안전 종료
+  mode = 'hung';
+  const c2 = createAgyAcpClient({ exe: 'agy.exe', cwd, spawnImpl, exitWaitMs: 50 });
+  const p2 = c2.prompt({ promptBlocks: [{ type: 'text', text: 'hung inference' }], model: 'gemini-4-neon', thinkingLevel: 'high' });
+  p2.catch(() => {});
+  await new Promise(r => setTimeout(r, 20));
+  const cancelRes2 = await c2.cancelPrompt({ graceMs: 30 });
+  assert.equal(cancelRes2.settled, false);
+  assert.equal(cancelRes2.closed, true);
+  assert.equal(c2.running, false);
+  await assert.rejects(() => p2, /closed/);
+});
+
+test('installAgyMain immediate steer preserves live session on graceful cancel, avoids native fallback on timeout, cancels running terminal immediately, and waits for detached delegation', async t => {
+  const runtimeDir = tempDir(t);
+  recordAgyUsage(runtimeDir, { status: 'ok', weeklyRemainingRatio: 0.9, groups: { gemini: { weeklyRemainingRatio: 0.9 } } });
+
+  // 1) 추론 중 즉시 스티어링(graceful cancel) → 같은 AGY 클라이언트 세션 유지, 네이티브 폴백 없음
+  {
+    const { session, nativeCalls } = createMockSession();
+    let steering = ['STEER_NOW'];
+    session.getSteeringMessages = () => steering;
+    let clientCreates = 0;
+    const promptTexts = [];
+    let activeResolve;
+    let onUpdateRef;
+    const clientFactory = ({ onUpdate }) => {
+      clientCreates++;
+      onUpdateRef = onUpdate;
+      let running = true;
+      return {
+        get running() { return running; },
+        get sessionId() { return 'live-sess-1'; },
+        get resumed() { return false; },
+        async prompt({ promptBlocks }) {
+          promptTexts.push(promptBlocks.map(b => b.text).join('\n'));
+          if (promptTexts.length === 1) {
+            return new Promise(resolve => { activeResolve = resolve; });
+          }
+          onUpdateRef({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'STEERED_OK' } });
+          return { stopReason: 'end_turn' };
+        },
+        async cancelPrompt() {
+          activeResolve?.({ stopReason: 'cancelled' });
+          return { cancelled: true, settled: true, closed: false };
+        },
+        async close() { running = false; },
+      };
+    };
+    const agyMain = installAgyMain({
+      session, runtimeDir, cwd: runtimeDir, enabled: true, exe: () => 'agy.exe',
+      getTools: () => [], clientFactory,
+      bridgeFactory: async () => ({ mcpServerSpec: { name: 'ade', command: 'node', args: [], env: [] }, pendingDetached: () => [], close: async () => {} }),
+      refreshUsage: () => null,
+    });
+    const firstTurn = session.agent.runPromptMessages([{ role: 'user', content: 'FIRST_INF', timestamp: 1 }]);
+    await new Promise(r => setTimeout(r, 10));
+    const steerRes = agyMain.requestSteer({ immediate: true });
+    assert.equal(steerRes.mode, 'immediate');
+    await firstTurn;
+    steering = [];
+    await session.agent.runPromptMessages([{ role: 'user', content: 'STEER_NOW', timestamp: 2 }], { skipInitialSteeringPoll: true });
+    assert.equal(clientCreates, 1, 'same live AGY client must be reused without context_diverged reset');
+    assert.equal(nativeCalls.length, 0);
+    await agyMain.dispose();
+  }
+
+  // 2) cancelPrompt 타임아웃으로 close() 시 네이티브 폴백(originalRunContinuation)이나 error로 오판하지 않는다
+  {
+    const { session, nativeCalls } = createMockSession();
+    session.getSteeringMessages = () => ['STEER_TIMEOUT'];
+    let clientCreates = 0;
+    let rejectFirst;
+    const clientFactory = ({ onUpdate }) => {
+      const id = ++clientCreates;
+      let running = true;
+      return {
+        get running() { return running; },
+        get sessionId() { return 'sess-' + id; },
+        get resumed() { return false; },
+        async prompt() {
+          if (id === 1) return new Promise((_res, rej) => { rejectFirst = rej; });
+          onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'RECOVERED_AGY' } });
+          return { stopReason: 'end_turn' };
+        },
+        async cancelPrompt() {
+          running = false;
+          rejectFirst?.(Error('AGY ACP client closed'));
+          return { cancelled: true, settled: false, closed: true };
+        },
+        async close() { running = false; },
+      };
+    };
+    const agyMain = installAgyMain({
+      session, runtimeDir, cwd: runtimeDir, enabled: true, exe: () => 'agy.exe',
+      getTools: () => [], clientFactory,
+      bridgeFactory: async () => ({ mcpServerSpec: { name: 'ade', command: 'node', args: [], env: [] }, pendingDetached: () => [], close: async () => {} }),
+      refreshUsage: () => null,
+    });
+    const firstTurn = session.agent.runPromptMessages([{ role: 'user', content: 'HUNG_INF', timestamp: 10 }]);
+    await new Promise(r => setTimeout(r, 10));
+    agyMain.requestSteer({ immediate: true });
+    await firstTurn;
+    assert.equal(nativeCalls.length, 0, 'steer cancel timeout must NEVER fall back to Pi native');
+    assert.equal(session.agent.state.messages.at(-1).stopReason, 'aborted');
+    await session.agent.runPromptMessages([{ role: 'user', content: 'STEER_TIMEOUT', timestamp: 11 }], { skipInitialSteeringPoll: true });
+    assert.equal(clientCreates, 2);
+    assert.equal(nativeCalls.length, 0);
+    await agyMain.dispose();
+  }
+
+  // 3) 터미널(run_command) 실행 중 스티어링은 진행 중인 명령을 즉시 취소하고 도구 카드를 오류(취소) 상태로 마감한다
+  {
+    const { session, events } = createMockSession();
+    session.getSteeringMessages = () => ['STOP_TERMINAL_STEER'];
+    let cancelCount = 0;
+    let resolvePrompt;
+    let updateFn;
+    const clientFactory = ({ onUpdate }) => {
+      updateFn = onUpdate;
+      return {
+        get running() { return true; },
+        get sessionId() { return 'sess-term'; },
+        get resumed() { return false; },
+        async prompt() {
+          updateFn({ sessionUpdate: 'tool_call', toolCallId: 'cmd-1', name: 'run_command', kind: 'execute', args: { CommandLine: 'npm test' }, status: 'in_progress' });
+          return new Promise(resolve => { resolvePrompt = resolve; });
+        },
+        async cancelPrompt() {
+          cancelCount++;
+          resolvePrompt?.({ stopReason: 'cancelled' });
+          return { cancelled: true, settled: true, closed: false };
+        },
+        async close() {},
+      };
+    };
+    const agyMain = installAgyMain({
+      session, runtimeDir, cwd: runtimeDir, enabled: true, exe: () => 'agy.exe',
+      getTools: () => [], clientFactory, steerAfterToolsDebounceMs: 20,
+      bridgeFactory: async () => ({ mcpServerSpec: { name: 'ade', command: 'node', args: [], env: [] }, pendingDetached: () => [], close: async () => {} }),
+      refreshUsage: () => null,
+    });
+    const turn = session.agent.runPromptMessages([{ role: 'user', content: 'RUN_CMD', timestamp: 20 }]);
+    await new Promise(r => setTimeout(r, 15));
+    assert.equal(agyMain.hasActiveTools(), true);
+    const res = agyMain.requestSteer({ immediate: true });
+    assert.equal(res.mode, 'immediate');
+    assert.equal(cancelCount, 1, 'running terminal tool must be cancelled immediately on steer');
+    await turn;
+    const endedTool = events.find(e => e.type === 'tool_execution_end' && e.toolCallId === 'cmd-1');
+    assert.ok(endedTool, 'interrupted terminal tool card must be closed');
+    assert.equal(endedTool.isError, true);
+    await agyMain.dispose();
+  }
+
+  // 4) 분리된 위임(awaitDetached) 대기 중 스티어링은 백그라운드 워커(abortTurnCalls)를 죽이지 않고 완료 결과를 다음 스티어링 턴에 넘긴다
+  {
+    const { session } = createMockSession();
+    let steering = ['STEER_WITH_DELEGATE_RESULT'];
+    session.getSteeringMessages = () => steering;
+    let abortTurnCallsCount = 0;
+    let resolveDetached;
+    let pending = [{ waitId: 'w-1', toolName: 'delegate_tasks' }];
+    const promptsReceived = [];
+    const clientFactory = ({ onUpdate }) => ({
+      get running() { return true; },
+      get sessionId() { return 'sess-detached'; },
+      get resumed() { return false; },
+      async prompt({ promptBlocks }) {
+        promptsReceived.push(promptBlocks.map(b => b.text).join('\n'));
+        if (promptsReceived.length > 1) {
+          onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'COMBINED_OK' } });
+        }
+        return { stopReason: 'end_turn' };
+      },
+      async cancelPrompt() { return { cancelled: true, settled: true, closed: false }; },
+      async close() {},
+    });
+    const bridge = {
+      mcpServerSpec: { name: 'ade', command: 'node', args: [], env: [] },
+      pendingDetached: () => pending,
+      awaitDetached: () => new Promise(resolve => { resolveDetached = resolve; }),
+      abortTurnCalls: async () => { abortTurnCallsCount++; },
+      close: async () => {},
+    };
+    const agyMain = installAgyMain({
+      session, runtimeDir, cwd: runtimeDir, enabled: true, exe: () => 'agy.exe',
+      getTools: () => [], clientFactory, bridgeFactory: async () => bridge, refreshUsage: () => null,
+    });
+    const turn = session.agent.runPromptMessages([{ role: 'user', content: 'DELEGATE_WORK', timestamp: 30 }]);
+    await new Promise(r => setTimeout(r, 15));
+    assert.equal(agyMain.hasPendingDetached(), true);
+    const res = agyMain.requestSteer({ immediate: true });
+    assert.equal(res.mode, 'after_tools');
+    assert.equal(abortTurnCallsCount, 0, 'detached delegation workers must NOT be aborted on steer');
+    pending = [];
+    resolveDetached([{ waitId: 'w-1', toolName: 'delegate_tasks', result: { content: [{ type: 'text', text: 'WORKER_OUTPUT_42' }], isError: false } }]);
+    await turn;
+    // 다음 스티어링 턴에 위임 결과가 함께 전달된다.
+    steering = [];
+    await session.agent.runPromptMessages([{ role: 'user', content: 'STEER_WITH_DELEGATE_RESULT', timestamp: 31 }], { skipInitialSteeringPoll: true });
+    assert.match(promptsReceived[1], /WORKER_OUTPUT_42/);
+    assert.match(promptsReceived[1], /STEER_WITH_DELEGATE_RESULT/);
+    await agyMain.dispose();
+  }
+});
+
+test('installAgyMain syncs external turns appended after lastSyncedMessage and resets ACP session when switching Gemini <-> 3p group', async () => {
+  const runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ade-agy-main-ext-'));
+  try {
+    const nowMs = Date.now();
+    const { recordAgyUsage } = await import('../src/agy-cli.mjs');
+    recordAgyUsage(runtimeDir, {
+      groups: {
+        gemini: {
+          weekly: { remaining: 0.8, resetAt: nowMs + 86_400_000 },
+          fiveHour: { remaining: 0.9, resetAt: nowMs + 3_600_000 },
+        },
+        '3p': {
+          weekly: { remaining: 0.7, resetAt: nowMs + 86_400_000 },
+          fiveHour: { remaining: 0.8, resetAt: nowMs + 3_600_000 },
+        },
+      },
+    }, { now: nowMs, reserveRatio: 0.05 });
+
+    let clientCount = 0;
+    const prompts = [];
+    const session = {
+      agent: {
+        state: {
+          model: { id: 'gemini-4-neon', provider: 'google-vertex', api: 'google-vertex', contextWindow: 1_000_000 },
+          thinkingLevel: 'high',
+          messages: [],
+        },
+        async runWithLifecycle(fn) { return await fn(new AbortController().signal); },
+        async processEvents(ev) { if (ev.type === 'message_end' && ev.message) session.agent.state.messages.push(ev.message); },
+        async runPromptMessages() { throw new Error('unexpected native'); },
+        async runContinuation() { throw new Error('unexpected native continuation'); },
+      },
+      sessionManager: { getSessionId: () => 's-ext', getBranch: () => [], getEntries: () => [], appendCustomEntry() {}, appendUsage() {} },
+    };
+    const agyMain = installAgyMain({
+      session, runtimeDir, cwd: runtimeDir, enabled: true, exe: () => 'agy.exe', reserveRatio: 0.05, now: () => nowMs,
+      getTools: () => [], refreshUsage: () => null, agyMcpConfigFile: null,
+      bridgeFactory: async () => ({ mcpServerSpec: { name: 'ade', command: 'node', args: [] }, setSoftTimeoutMs() {}, pendingDetached: () => [], abortTurnCalls: async () => {}, close: async () => {} }),
+      clientFactory: ({ onUpdate }) => {
+        const idx = ++clientCount;
+        return {
+          running: true,
+          sessionId: `sid-${idx}`,
+          ensureSession: async () => `sid-${idx}`,
+          prompt: async ({ promptBlocks, model, thinkingLevel }) => {
+            prompts.push({ idx, model, thinkingLevel, text: promptBlocks.map(b => b.text).join('\n') });
+            onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `REPLY_${idx}` } });
+            return { stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 20 } };
+          },
+          close() {},
+        };
+      },
+    });
+
+    await session.agent.runPromptMessages([{ role: 'user', content: 'TURN_1_GEMINI', timestamp: 1 }]);
+    assert.equal(clientCount, 1);
+
+    // 바깥 래퍼(Claude CLI)가 턴 2를 직접 처리해 messages 꼬리가 늘어난 상황을 모사한다.
+    session.agent.state.messages.push(
+      { role: 'user', content: 'TURN_2_CLAUDE_EXTERNAL', timestamp: 2 },
+      { role: 'assistant', content: [{ type: 'text', text: 'CLAUDE_EXTERNAL_REPLY' }], timestamp: 3 },
+    );
+
+    // 턴 3에서 Gemini(AGY)로 돌아오면 세션을 버리지 않되 누락된 Claude 턴을 머리말로 붙인다.
+    await session.agent.runPromptMessages([{ role: 'user', content: 'TURN_3_BACK_TO_GEMINI', timestamp: 4 }]);
+    assert.equal(clientCount, 1, 'same group keeps live ACP client');
+    assert.match(prompts[1].text, /TURN_2_CLAUDE_EXTERNAL/);
+    assert.match(prompts[1].text, /CLAUDE_EXTERNAL_REPLY/);
+    assert.match(prompts[1].text, /TURN_3_BACK_TO_GEMINI/);
+
+    // 턴 4에서 Anthropic 3p(Opus 5.5 xhigh)로 전환하면 그룹 변경으로 새 ACP 세션을 열고 xhigh->high로 매핑한다.
+    session.agent.state.model = { id: 'claude-opus-5-5', provider: 'anthropic', api: 'anthropic-messages', contextWindow: 1_000_000 };
+    session.agent.state.thinkingLevel = 'xhigh';
+    await session.agent.runPromptMessages([{ role: 'user', content: 'TURN_4_AGY_3P', timestamp: 5 }]);
+    assert.equal(clientCount, 2, 'switching gemini -> 3p resets ACP client cleanly');
+    assert.equal(prompts[2].model, 'claude-opus-5-5');
+    assert.equal(prompts[2].thinkingLevel, 'high');
+    assert.match(prompts[2].text, /TURN_3_BACK_TO_GEMINI/);
+    await agyMain.dispose();
+  } finally {
+    fs.rmSync(runtimeDir, { recursive: true, force: true });
+  }
+});

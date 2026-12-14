@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {promisify} from 'node:util';
-import {maskPaths,format} from '../src/doctor.mjs';
+import {maskPaths,format,checkDiskFreeSpace,DISK_MIN_FREE_BYTES,DISK_WARN_FREE_BYTES} from '../src/doctor.mjs';
 
 const appRoot=path.resolve(import.meta.dirname,'..');
 const freePort=()=>new Promise(resolve=>{const server=net.createServer().listen(0,'127.0.0.1',()=>{const value=server.address().port;server.close(()=>resolve(value));});});
@@ -30,8 +30,20 @@ test('with no settings and no login the check ends 0, lists what is missing and 
  const {stdout,code}=await doctor(minimalEnv({ADE_SETTINGS_DIR:path.join(root,'settings'),ADE_RUNTIME_DIR:path.join(root,'runtime'),ADE_PORT:String(await freePort()),ADE_ENV_FILE:envFile}));
  assert.equal(code,0);
  assert.match(stdout,/✖ 연결: 쓸 수 있는 연결이 없습니다\./);assert.match(stdout,/npm run login/);
- assert.match(stdout,/✔ 포트: \d+: 비어 있음/);assert.match(stdout,/! 프로젝트 폴더: 없음/);assert.match(stdout,/\.env: .*1개 이름을 읽음/);
+ assert.match(stdout,/✔ 포트: \d+: 비어 있음/);assert.match(stdout,/! 프로젝트 폴더: 없음/);assert.match(stdout,/\.env: .*1개 이름을 읽음/);assert.match(stdout,/디스크 여유 용량:/);
  assert.equal(stdout.includes('do-not-print-me'),false);
+});
+
+test('disk free space check flags <1GiB as error, <5GiB as warning, and >=5GiB as ok, walking up to existing ancestors',t=>{
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'ade-doctor-disk-'));t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+ const nested=path.join(root,'not','created','yet');
+ let probed='';
+ const low=checkDiskFreeSpace(nested,{statfs:dir=>{probed=dir;return {bavail:Math.floor((DISK_MIN_FREE_BYTES-1)/4096),bsize:4096};}});
+ assert.equal(probed,root);assert.equal(low.status,'✖');assert.match(low.detail,/1 GiB 미만/);
+ const warn=checkDiskFreeSpace(root,{statfs:()=>({bavail:Math.floor((DISK_WARN_FREE_BYTES-4096)/4096),bsize:4096})});
+ assert.equal(warn.status,'!');assert.match(warn.detail,/5 GiB 미만/);
+ const ok=checkDiskFreeSpace(root,{statfs:()=>({bavail:Math.ceil((DISK_WARN_FREE_BYTES*2)/4096),bsize:4096})});
+ assert.equal(ok.status,'✔');
 });
 
 test('a broken settings file ends the check with 1 and names the problem, and a missing Vertex key file is named',{timeout:120000},async t=>{

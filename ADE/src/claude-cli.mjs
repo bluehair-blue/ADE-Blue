@@ -95,19 +95,19 @@ export async function tryClaudeCliFirst({enabled,exe,runtimeDir,provider,model,t
  if(!enabled||provider!=='anthropic')return {status:'skipped'};
  if(!exe)return {status:'missing',model,message:'실행 파일을 찾지 못했습니다.'};
  try{
-  const blocked=claudeQuotaBlock(runtimeDir,{now:now(),reserveRatio});
+  const blocked=claudeQuotaBlock(runtimeDir,{now:now(),reserveRatio,model});
   if(blocked)return {...blocked,model};
   let resetAt=null,weeklyRemaining=null;
   const onRateLimit=info=>{
    try{
-    const saved=recordClaudeRateLimit(runtimeDir,info,{now:now(),reserveRatio});
+    const saved=recordClaudeRateLimit(runtimeDir,info,{now:now(),reserveRatio,model});
     if(typeof saved?.weekly?.remaining==='number')weeklyRemaining=saved.weekly.remaining;
-    if(saved?.exhaustedUntil)resetAt=saved.exhaustedUntil;
+    if(saved?.modelExhaustedUntil||saved?.exhaustedUntil)resetAt=saved.modelExhaustedUntil??saved.exhaustedUntil;
    }catch{}
   };
   const result=await run({exe,model,thinking,systemPrompt,prompt,onRateLimit,timeoutMs,signal});
   // 한도 기록을 적지 못해도 이번 답이나 넘김은 그대로 간다.
-  try{if(result.status==='exhausted')result.recheckAt=rememberClaudeExhausted(runtimeDir,{now:now(),resetAt,message:result.message});else if(result.status==='ok')forgetClaudeExhausted(runtimeDir);}catch{}
+  try{if(result.status==='exhausted')result.recheckAt=rememberClaudeExhausted(runtimeDir,{now:now(),resetAt,message:result.message,model});else if(result.status==='ok')forgetClaudeExhausted(runtimeDir,{model});}catch{}
   return {...result,model,...(weeklyRemaining===null?{}:{weeklyRemaining})};
  }catch(error){return {status:'failed',model,message:error.message};}
 }

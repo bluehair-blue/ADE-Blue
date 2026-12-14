@@ -4,7 +4,25 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {createDebugLogger,withDebugContext} from './debug-log.mjs';
 import {evaluate} from './command-guard.mjs';
+import {envFileKeyNames} from './env-file.mjs';
 import {MCP_TOOL_INPUT,MCP_TOOL_RENAMED} from './platform/ade-tools.mjs';
+
+// 워커 터미널에 공급자 API 키·ADE 내부 브리지 토큰·일반 토큰 접미사·.env 파일에 선언된 키가 그대로 상속되지 않게 뺀다.
+// 사용자가 다른 프로젝트 빌드용으로 OS에 둔 변수(예: TAURI_SIGNING_PRIVATE_KEY)는 .env에 없으면 건드리지 않으며,
+// 필요 시 ADE_TERMINAL_KEEP_ENV / ADE_TERMINAL_STRIP_ENV로 예외를 지정할 수 있다.
+const TERMINAL_WITHHELD=/^(?:ANTHROPIC_|OPENAI_|GEMINI_API_KEY$|GOOGLE_API_KEY$|GOOGLE_APPLICATION_CREDENTIALS$|GITHUB_PERSONAL_ACCESS_TOKEN$|ADE_(?:MCP|CLAUDE)_TOOL_)|(?:^|_)(?:API_KEY|AUTH_TOKEN|ACCESS_TOKEN|SECRET_KEY|CLIENT_SECRET)$/i;
+export function terminalEnvironment(base=process.env,{envKeys,keep,strip}={}){
+  const allow=new Set([...String(base.ADE_TERMINAL_KEEP_ENV??'').split(','),...(keep??[])].map(name=>name.trim().toLowerCase()).filter(Boolean));
+  const extraStrip=new Set([...String(base.ADE_TERMINAL_STRIP_ENV??'').split(','),...(strip??[])].map(name=>name.trim().toLowerCase()).filter(Boolean));
+  const lookupEnv=base===process.env||base.NODE_TEST_CONTEXT||base.ADE_ENV_FILE||base.ADE_SETTINGS_DIR?base:{...base,...(process.env.NODE_TEST_CONTEXT?{NODE_TEST_CONTEXT:process.env.NODE_TEST_CONTEXT}:{})};
+  const fromEnvFiles=new Set((envKeys??envFileKeyNames({env:lookupEnv})).map(name=>name.toLowerCase()));
+  return Object.fromEntries(Object.entries(base).filter(([name])=>{
+    const lower=name.toLowerCase();
+    if(allow.has(lower))return true;
+    if(extraStrip.has(lower)||fromEnvFiles.has(lower))return false;
+    return !TERMINAL_WITHHELD.test(name);
+  }));
+}
 
 const schema = (properties, required = []) => ({ type: 'object', properties, required, additionalProperties: false });
 const str = { type: 'string' };
@@ -12,7 +30,7 @@ const text = (value, details = {}) => ({ content: [{ type: 'text', text: typeof 
 const redact = value => String(value).replace(/Bearer\s+[^\s]+|(?:sk-|AIza)[A-Za-z0-9_-]+/g, '[redacted]');
 
 // Pi-compatible definitions; no system prompt or provider policy is installed here.
-export function createTools({ projectRoot, runtimeDir, workerId = 'worker', onEvent = () => {}, sendMessage, bridgeFactory, getDebugContext=()=>({}), commandGuard=evaluate } = {}) {
+export function createTools({ projectRoot, runtimeDir, workerId = 'worker', onEvent = () => {}, sendMessage, bridgeFactory, getDebugContext=()=>({}), commandGuard=evaluate, env=process.env, readOnly=false } = {}) {
   if (!projectRoot) throw new Error('projectRoot is required');
   projectRoot = path.resolve(projectRoot);
   const safeWorkerId = String(workerId).replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -56,7 +74,7 @@ export function createTools({ projectRoot, runtimeDir, workerId = 'worker', onEv
       return { ...result, details: { ...(result.details ?? {}), tool: name, isError: Boolean(result.isError), cancelled: Boolean(signal?.aborted) } };
     } finally { signal?.removeEventListener('abort', abort); }
   }
-  const tools = [definition('terminal', 'Run a command in the project terminal and stream stdout/stderr.', schema({ command: str, cwd: str, timeoutMs: { type: 'number', minimum: 1 }, shell: str }, ['command']), async (id, args, signal, onUpdate) => {
+  const tools = readOnly ? [] : [definition('terminal', 'Run a command in the project terminal and stream stdout/stderr.', schema({ command: str, cwd: str, timeoutMs: { type: 'number', minimum: 1 }, shell: str }, ['command']), async (id, args, signal, onUpdate) => {
     if (disposed || signal?.aborted) return text('Terminal cancelled before execution', { isError: true, cancelled: true });
     const cwd = path.resolve(projectRoot, args.cwd || '.');
     if (!fs.statSync(cwd).isDirectory()) throw new Error('Terminal cwd is not a directory');
@@ -68,7 +86,7 @@ export function createTools({ projectRoot, runtimeDir, workerId = 'worker', onEv
     const outputPath=path.join(outputDir,'terminal-'+crypto.randomUUID()+'.log');
     let outputFd=fs.openSync(outputPath,'wx'),outputBytes=0,totalChars=0,outputStorageError;
     return new Promise(resolve => {
-      const child = spawn(shell, shellArgs, { cwd, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
+      const child = spawn(shell, shellArgs, { cwd, env: terminalEnvironment(env), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
       debug?.write('terminal.spawn',{pid:child.pid,shell,cwd,command:args.command,timeoutMs:args.timeoutMs});
       let output = '', timedOut = false, cancelled = false, failure, settled = false;
       const stop = () => {
@@ -109,22 +127,24 @@ export function createTools({ projectRoot, runtimeDir, workerId = 'worker', onEv
       if (signal?.aborted) stop();
     });
   })];
-  const specs = [
-    ['browser', 'Use the project browser: open, inspect, interact, or capture.', schema({ action: { enum: ['open','snapshot','click','fill','press','screenshot','close'] }, url: str, selector: str, role: str, name: str, text: str, key: str }, ['action'])],
-    ['computer', 'Inspect Windows windows, capture, then interact with the captured window.', schema({ action: { enum: ['windows','capture','click','type','keys','scroll'] }, window: str, x: { type: 'number' }, y: { type: 'number' }, text: str, key: { enum: ['ENTER','TAB','ESC','BACKSPACE','DELETE','CTRL+A','CTRL+C','CTRL+V','CTRL+S','UP','DOWN','LEFT','RIGHT'] }, delta: { type: 'number' } }, ['action'])],
-    ['preview', 'Open a project file or local development URL in the side preview.', schema({ path: str, url: str, title: str })],
-    ['progress', 'Publish a brief progress update.', schema({ text: str }, ['text'])],
-    ['connections', 'Discover configured MCP tools, instructions and resources, or read a resource.', schema({ action: { enum: ['list','tools','resources','read'] }, server: str, uri: str, cursor: str }, ['action'])],
-    ['mcp_tool', 'Call a discovered MCP tool using its schema and server instructions. ' + MCP_TOOL_RENAMED, MCP_TOOL_INPUT],
-  ];
+  const specs = readOnly
+    ? [['progress', 'Publish a brief progress update.', schema({ text: str }, ['text'])]]
+    : [
+        ['browser', 'Use the project browser to open a URL (including external docs), inspect its snapshot, interact, or capture.', schema({ action: { enum: ['open','snapshot','click','fill','press','screenshot','close'] }, url: str, selector: str, role: str, name: str, text: str, key: str }, ['action'])],
+        ['computer', 'Inspect Windows windows, capture, then interact with the captured window.', schema({ action: { enum: ['windows','capture','click','type','keys','scroll'] }, window: str, x: { type: 'number' }, y: { type: 'number' }, text: str, key: { enum: ['ENTER','TAB','ESC','BACKSPACE','DELETE','CTRL+A','CTRL+C','CTRL+V','CTRL+S','UP','DOWN','LEFT','RIGHT'] }, delta: { type: 'number' } }, ['action'])],
+        ['preview', 'Open a project file or local development URL in the side preview.', schema({ path: str, url: str, title: str })],
+        ['progress', 'Publish a brief progress update.', schema({ text: str }, ['text'])],
+        ['connections', 'Discover configured MCP tools, instructions and resources, or read a resource.', schema({ action: { enum: ['list','tools','resources','read'] }, server: str, uri: str, cursor: str }, ['action'])],
+        ['mcp_tool', 'Call a discovered MCP tool using its schema and server instructions. ' + MCP_TOOL_RENAMED, MCP_TOOL_INPUT],
+      ];
   for (const [name, description, parameters] of specs) tools.push(definition(name, description, parameters, async (_id, args, signal) => {
     try { return await bridged(name, args, signal); }
     catch (error) { debug?.write('tool.bridge_error',{name,error},{level:'error'});return text(redact(error.message), { isError: true, tool: name, cancelled: Boolean(signal?.aborted) }); }
   }));
-  if (sendMessage) tools.push(definition('send_message', 'Send a message to another worker.', schema({ recipient: str, message: str }, ['recipient','message']), async (_id, args) => text(await sendMessage({ from: workerId, ...args }))));
+  if (sendMessage && !readOnly) tools.push(definition('send_message', 'Send a message to another worker.', schema({ recipient: str, message: str }, ['recipient','message']), async (_id, args) => text(await sendMessage({ from: workerId, ...args }))));
   Object.defineProperties(tools, {
     dispose: { value: async () => { disposed = true; for (const stop of active) stop(); try{if (bridgePromise) await (await bridgePromise).close();}finally{debug?.write('tools.closed',{});await debug?.close();} } },
-    capabilities: { value: async () => { try { return { terminal: { status: 'ready' }, ...(await bridge()).capabilities(session) }; } catch (error) { return { terminal: { status: 'ready' }, bridge: { status: 'unavailable', error: redact(error.message) } }; } } },
+    capabilities: { value: async () => { if (readOnly) return { readOnly: true }; try { return { terminal: { status: 'ready' }, ...(await bridge()).capabilities(session) }; } catch (error) { return { terminal: { status: 'ready' }, bridge: { status: 'unavailable', error: redact(error.message) } }; } } },
   });
   return tools;
 }

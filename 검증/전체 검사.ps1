@@ -80,6 +80,14 @@ try {
         Invoke-Native 'pwsh' @('-NoProfile', '-File', '검증/Test-Usage.ps1')
     })
 
+    [void](Invoke-Check '할 일 갱신 검사' {
+        Invoke-Native 'node' @('--test', '검증/할 일 갱신 검사.mjs')
+    })
+
+    [void](Invoke-Check '할 일 내보내기 검사' {
+        Invoke-Native 'node' @('--test', '검증/할 일 내보내기 검사.mjs')
+    })
+
     [void](Invoke-Check '관제 선택자 계약' {
         Invoke-Native 'node' @('--test', '검증/관제 선택자 계약.mjs')
     })

@@ -28,10 +28,24 @@ static class Usage
     }
     internal static bool Stale(UsageReading value, DateTimeOffset now)
         => now - DateTimeOffset.Parse(value.ObservedAt) > TimeSpan.FromHours(2);
+    internal static bool WindowResetPassed(UsageWindow window, DateTimeOffset observedAt, DateTimeOffset now)
+        => window.ResetAt is not null && DateTimeOffset.TryParse(window.ResetAt, out var resetAt) && observedAt < resetAt && resetAt <= now;
+    internal static bool ResetPassed(UsageReading value, DateTimeOffset now)
+    {
+        if (!DateTimeOffset.TryParse(value.ObservedAt, out var observedAt)) return false;
+        foreach (var window in value.Windows)
+            if (WindowResetPassed(window, observedAt, now)) return true;
+        return false;
+    }
     internal static string Detail(UsageReading? value, DateTimeOffset now)
     {
         if (value is null) return "연결 상태를 확인하고 있습니다";
-        var prefix = value.Status switch { "needs_login" => "로그인 필요 · ", "error" => "갱신 실패 · ", _ => Stale(value, now) ? "이전 값 · " : "" };
+        var prefix = value.Status switch
+        {
+            "needs_login" => "로그인 필요 · ",
+            "error" => "갱신 실패 · ",
+            _ => Stale(value, now) ? "이전 값 · " : ResetPassed(value, now) ? "초기화 지남 · " : ""
+        };
         return prefix + value.Detail;
     }
     internal static void SelfTest()
@@ -41,8 +55,14 @@ static class Usage
         var text = JsonSerializer.Serialize(reading, Program.Json);
         var parsed = Parse(text, "claude");
         if (parsed.Windows.Length != 1 || parsed.Windows[0].UsedPercent != 4) throw new Exception("Usage round-trip failed");
-        if (Stale(reading, DateTimeOffset.Parse(reading.ObservedAt).AddMinutes(61))) throw new Exception("61-minute reading marked stale");
-        if (!Stale(reading, DateTimeOffset.Parse(reading.ObservedAt).AddMinutes(121))) throw new Exception("Stale reading failed");
+        var observed = DateTimeOffset.Parse(reading.ObservedAt);
+        if (Stale(reading, observed.AddMinutes(61))) throw new Exception("61-minute reading marked stale");
+        if (!Stale(reading, observed.AddMinutes(121))) throw new Exception("Stale reading failed");
+        var withReset = reading with { Windows = [new("5시간", 50, observed.AddMinutes(30).ToString("o"))] };
+        if (ResetPassed(withReset, observed.AddMinutes(29))) throw new Exception("Future reset marked passed");
+        if (!ResetPassed(withReset, observed.AddMinutes(30))) throw new Exception("Elapsed reset not detected");
+        if (!Detail(withReset, observed.AddMinutes(31)).StartsWith("초기화 지남 · ", StringComparison.Ordinal)) throw new Exception("Detail missing reset-passed prefix");
+        if (!Detail(withReset, observed.AddHours(3)).StartsWith("이전 값 · ", StringComparison.Ordinal)) throw new Exception("Stale prefix should supersede reset-passed");
         void Refused(string json, string id, string message) { try { Parse(json, id); } catch (InvalidDataException) { return; } throw new Exception(message); }
         Refused(JsonSerializer.Serialize(reading with { Windows = [new("주간", 101)] }, Program.Json), "claude", "Invalid usage percentage accepted");
         Refused(text, "other", "Usage file for another row accepted");

@@ -7,11 +7,17 @@ import os from 'node:os';
 import path from 'node:path';
 import { listenOnSafePort } from './safe-port.mjs';
 import {
+  AGY_3P_FIVE_HOUR_FLOOR,
   DEFAULT_RESERVE_RATIO,
+  agy3pReviewModelId,
+  agy3pThinking,
+  agy3pUsageGate,
   agyBlockedUntil,
   agyFallbackLabel,
   agyModelId,
+  agyQuotaGroup,
   agyWeeklyReserveBlock,
+  ensureAgyUsage,
   forgetAgyExhausted,
   readAgyWeeklyQuota,
   refreshAgyUsageInBackground,
@@ -26,7 +32,21 @@ import {
   zeroPiUsage,
 } from './cli-main-policy.mjs';
 
-const AGY_MAIN_PROVIDERS = ['google-vertex', 'google', 'github-copilot'];
+const AGY_MAIN_PROVIDERS = ['google-vertex', 'google', 'github-copilot', 'anthropic'];
+
+function resolveAgyMainTarget(model, requestedThinkingLevel) {
+  if (!model || !AGY_MAIN_PROVIDERS.includes(model.provider)) return null;
+  const requested = requestedThinkingLevel || 'high';
+  if (model.provider === 'anthropic') {
+    const agyId = agy3pReviewModelId({ provider: model.provider, model: model.id, thinking: requested });
+    const thinkingLevel = agy3pThinking(requested);
+    if (!agyId || !thinkingLevel) return null;
+    return { agyId, modelId: model.id, thinkingLevel, requestedThinkingLevel: requested, is3p: true, group: '3p' };
+  }
+  const agyId = agyModelId(model.id, requested);
+  if (!agyId) return null;
+  return { agyId, modelId: model.id, thinkingLevel: requested, requestedThinkingLevel: requested, is3p: false, group: agyQuotaGroup(agyId) };
+}
 const EXCLUDED_NATIVE_TOOLS = new Set(['terminal', 'read', 'write', 'edit', 'grep', 'find', 'ls']);
 const DETACHABLE_TOOLS = new Set(['delegate_tasks', 'consult_models']);
 export const WAIT_ADE_TOOL_NAME = 'wait_for_ade_task';
@@ -93,7 +113,7 @@ const piSessionIdOf = session => {
  * - 포크/분할 복사를 막기 위해 Pi 세션 ID가 기록돼 있으면 현재 세션 ID와 같아야 한다.
  * - /tree 되돌리기를 막기 위해 파일 전체에서 같은 AGY 세션의 가장 최근 기록이 현재 갈래 안에 있어야 한다.
  */
-export function findResumableAgySession(session, { cwd, promptHash, priorMessages = [] } = {}) {
+export function findResumableAgySession(session, { cwd, promptHash, group, priorMessages = [] } = {}) {
   const sm = session?.sessionManager;
   if (typeof sm?.getBranch !== 'function') return null;
   let branch;
@@ -123,6 +143,7 @@ export function findResumableAgySession(session, { cwd, promptHash, priorMessage
   if (!data.piSessionId || !currentPiId || data.piSessionId !== currentPiId) return null;
   if (!data.cwd || (cwd && path.resolve(data.cwd) !== path.resolve(cwd))) return null;
   if (promptHash && data.promptHash !== promptHash) return null;
+  if (group && (data.group || 'gemini') !== group) return null;
 
   if (typeof sm.getEntries === 'function') {
     let allEntries;
@@ -592,9 +613,19 @@ export async function createAdeToolBridge({ getTools, onToolUpdate = () => {}, s
   };
 }
 
-export function agyMainStatusText({ runtimeDir, model, thinkingLevel, reserveRatio = DEFAULT_RESERVE_RATIO, now = Date.now() }) {
+export function agyMainStatusText({ runtimeDir, provider, model, thinkingLevel, requestedThinkingLevel, reserveRatio = DEFAULT_RESERVE_RATIO, now = Date.now() }) {
+  const is3p = provider === 'anthropic' || agyQuotaGroup(model) === '3p';
+  if (is3p) {
+    const req = requestedThinkingLevel ?? thinkingLevel ?? 'high';
+    const mapped = agy3pThinking(req) ?? thinkingLevel ?? 'high';
+    const id = agy3pReviewModelId({ provider: 'anthropic', model, thinking: req }) ?? `${model}-${mapped}`;
+    const weekly = readAgyWeeklyQuota(runtimeDir, { now, reserveRatio, model: id, group: '3p' });
+    const pct = weekly.known ? ` · 주간 ${Math.round(weekly.remaining * 100)}%` : '';
+    const mappedNote = req !== mapped ? `${model} (추론 ${req}→${mapped})` : id;
+    return `AGY 구독(3p) · ${mappedNote}${pct}`;
+  }
   const id = agyModelId(model, thinkingLevel);
-  const weekly = readAgyWeeklyQuota(runtimeDir, { now, reserveRatio });
+  const weekly = readAgyWeeklyQuota(runtimeDir, { now, reserveRatio, model: id ?? model });
   const pct = weekly.known ? ` · 주간 ${Math.round(weekly.remaining * 100)}%` : '';
   return `AGY 구독 · ${id ?? model}${pct}`;
 }
@@ -618,14 +649,20 @@ export function installAgyMain({
   onGuardBlock = () => {},
   onFilesChanged = () => {},
   onTrailingUsage = () => {},
+  onToolMetadata = () => {},
+  onDetachedChange = () => {},
   trace = () => {},
   clientFactory = createAgyAcpClient,
   bridgeFactory = createAdeToolBridge,
   refreshUsage = refreshAgyUsageInBackground,
+  ensureUsage = ensureAgyUsage,
+  fiveHourFloor = AGY_3P_FIVE_HOUR_FLOOR,
   agyMcpConfigFile,
   adeMcpScriptPath,
   softTimeoutMs = DEFAULT_BRIDGE_SOFT_TIMEOUT_MS,
   globalMcpVerifyMs = DEFAULT_GLOBAL_MCP_VERIFY_MS,
+  steerCancelGraceMs = 2500,
+  steerAfterToolsDebounceMs = 80,
   now = Date.now,
 }) {
   const agent = session.agent;
@@ -637,7 +674,10 @@ export function installAgyMain({
   let globalMcpFallback = false;
   let disposed = false;
   let active = false;
+  let activeTurnControl = null;
+  let pendingDetachedPreface = '';
   let agySessionHasContext = false;
+  let lastClientGroup = null;
   let lastKnownContextTokens = 0;
   let lastKnownContextWindow = 0;
   let lastSyncedMessage = null;
@@ -646,20 +686,53 @@ export function installAgyMain({
   let suppressPersistedResume = false;
   let pendingReset = false;
 
+  const hasPendingDetached = () => (bridge?.pendingDetached?.()?.length ?? 0) > 0;
+
   const isEligible = () => {
     if (!enabled || disposed) return { ok: false, reason: 'disabled' };
     const model = agent.state.model;
-    const thinkingLevel = agent.state.thinkingLevel || 'high';
-    const agyId = agyModelId(model?.id, thinkingLevel);
-    if (!model || !agyId || !AGY_MAIN_PROVIDERS.includes(model.provider)) return { ok: false, reason: 'skipped' };
+    const requestedThinkingLevel = agent.state.thinkingLevel || 'high';
+    const target = resolveAgyMainTarget(model, requestedThinkingLevel);
+    if (!target) return { ok: false, reason: 'skipped' };
     const executable = exe();
-    if (!executable) return { ok: false, reason: 'missing', agyId };
-    const reserve = agyWeeklyReserveBlock(runtimeDir, { now: now(), reserveRatio });
-    if (reserve) return { ok: false, reason: 'reserve_low', agyId, result: { ...reserve, model: agyId } };
-    const blockedUntil = agyBlockedUntil(runtimeDir, agyId, now(), reserveRatio);
-    if (blockedUntil) return { ok: false, reason: 'exhausted', agyId, result: { status: 'exhausted', model: agyId, recheckAt: blockedUntil } };
-    return { ok: true, executable, modelId: model.id, thinkingLevel, agyId };
+    if (!executable) return { ok: false, reason: 'missing', agyId: target.agyId };
+    if (target.is3p) {
+      const gate = agy3pUsageGate(runtimeDir, { now: now(), reserveRatio, fiveHourFloor });
+      if (gate.known && gate.block) {
+        return { ok: false, reason: gate.block.status, agyId: target.agyId, result: { ...gate.block, model: target.agyId } };
+      }
+      const blockedUntil = agyBlockedUntil(runtimeDir, target.agyId, now(), reserveRatio);
+      if (blockedUntil) return { ok: false, reason: 'exhausted', agyId: target.agyId, result: { status: 'exhausted', model: target.agyId, recheckAt: blockedUntil } };
+      return {
+        ok: true,
+        executable,
+        provider: model.provider,
+        ...target,
+        needs3pUsageCheck: !gate.known,
+      };
+    }
+    const reserve = agyWeeklyReserveBlock(runtimeDir, { now: now(), reserveRatio, model: target.agyId });
+    if (reserve) return { ok: false, reason: 'reserve_low', agyId: target.agyId, result: { ...reserve, model: target.agyId } };
+    const blockedUntil = agyBlockedUntil(runtimeDir, target.agyId, now(), reserveRatio);
+    if (blockedUntil) return { ok: false, reason: 'exhausted', agyId: target.agyId, result: { status: 'exhausted', model: target.agyId, recheckAt: blockedUntil } };
+    return { ok: true, executable, provider: model.provider, ...target, needs3pUsageCheck: false };
   };
+
+  async function verify3pUsageIfNeeded(check) {
+    if (!check.ok || !check.is3p || !check.needs3pUsageCheck) return check;
+    onStatus('AGY 구독(3p) 사용량 확인 중');
+    try {
+      await ensureUsage?.({ exe: check.executable, runtimeDir, group: '3p', reserveRatio, now });
+    } catch {}
+    const gate = agy3pUsageGate(runtimeDir, { now: now(), reserveRatio, fiveHourFloor });
+    if (!gate.known) {
+      return { ok: false, reason: 'usage_unknown', agyId: check.agyId, result: { status: 'failed', model: check.agyId, message: 'AGY 3p 사용량을 확인하지 못했습니다.' } };
+    }
+    if (gate.block) {
+      return { ok: false, reason: gate.block.status, agyId: check.agyId, result: { ...gate.block, model: check.agyId } };
+    }
+    return { ...check, needs3pUsageCheck: false };
+  }
 
   function persistResetEntry(reason, sessionId = lastPersistedSessionId) {
     if (typeof session?.sessionManager?.appendCustomEntry !== 'function') return;
@@ -680,6 +753,8 @@ export function installAgyMain({
     client?.close();
     client = null;
     agySessionHasContext = false;
+    lastClientGroup = null;
+    pendingDetachedPreface = '';
     lastKnownContextTokens = 0;
     lastKnownContextWindow = 0;
     lastSyncedMessage = null;
@@ -703,7 +778,7 @@ export function installAgyMain({
     onReset: reason => resetSession(reason),
   });
 
-  async function ensureClient(executable, { priorMessages = [] } = {}) {
+  async function ensureClient(executable, { priorMessages = [], group } = {}) {
     if (client?.running) return { client, resumeCandidate: null, useGlobalMcp: false, toolsListBefore: null };
     if (!bridge) {
       bridge = await bridgeFactory({ getTools });
@@ -720,7 +795,7 @@ export function installAgyMain({
     currentPromptHash = promptHashOf(systemPromptAppend);
     const resumeCandidate = suppressPersistedResume
       ? null
-      : findResumableAgySession(session, { cwd, promptHash: currentPromptHash, priorMessages });
+      : findResumableAgySession(session, { cwd, promptHash: currentPromptHash, group, priorMessages });
     const toolsListBefore = typeof bridge?.toolsListCount === 'number' ? bridge.toolsListCount : null;
     const verifyToolsConnected = toolsListBefore === null
       ? null
@@ -748,6 +823,7 @@ export function installAgyMain({
       onUpdate: (update) => currentUpdateHandler?.(update),
     });
     agySessionHasContext = false;
+    pendingDetachedPreface = '';
     lastKnownContextTokens = 0;
     lastKnownContextWindow = 0;
     lastSyncedMessage = null;
@@ -758,8 +834,11 @@ export function installAgyMain({
   let currentUpdateHandler = null;
   let currentGuardBlockHandler = null;
 
-  async function runTurnWithAgy(messages, check) {
-    const priorMessages = agent.state.messages.slice();
+  async function runTurnWithAgy(messages, check, runOptions = {}) {
+    const appendUserMessages = runOptions.appendUserMessages !== false;
+    const priorMessages = Array.isArray(runOptions.priorMessages)
+      ? runOptions.priorMessages.slice()
+      : agent.state.messages.slice();
     let fallbackResult = null;
     let emittedAssistantOrTool = false;
 
@@ -786,12 +865,109 @@ export function installAgyMain({
       let contextTokens = 0;
       let contextWindow = 0;
       const startedTools = new Map();
+      const completedToolsInTurn = [];
+      let steerCancelRequested = false;
+      let steerAfterTools = false;
+      let steerCancelPromise = null;
+      let steerDebounceTimer = null;
+      let promptInFlight = false;
       // 차단된 뒤 모델이 아직 글을 내지 않은 것들. 남은 채로 턴이 끝나면 차단 때문에 끊긴 것이다.
       const unansweredBlocks = [];
       currentGuardBlockHandler = info => unansweredBlocks.push(info);
       let usage = null;
       let queue = Promise.resolve();
       const enqueue = fn => { queue = queue.then(fn, fn); return queue; };
+
+      const closeUnfinishedTools = async (isError = false) => {
+        for (const [toolCallId, tracked] of startedTools.entries()) {
+          if (!tracked.ended) {
+            tracked.ended = true;
+            await agent.processEvents({
+              type: 'tool_execution_end',
+              toolCallId,
+              toolName: tracked.toolName,
+              result: { content: [{ type: 'text', text: '' }] },
+              isError,
+              durationMs: Date.now() - tracked.startedAt,
+            });
+          }
+        }
+      };
+
+      const isTerminalTracked = t => t?.kind === 'execute' || /^(?:terminal|run_command|bash)$/i.test(String(t?.toolName || ''));
+      const unfinishedToolCount = () => {
+        let count = 0;
+        for (const t of startedTools.values()) if (!t.ended) count++;
+        return count;
+      };
+      const unfinishedNonTerminalToolCount = () => {
+        let count = 0;
+        for (const t of startedTools.values()) if (!t.ended && !isTerminalTracked(t)) count++;
+        return count;
+      };
+      const hasQueuedSteering = () => {
+        if (typeof session.getSteeringMessages === 'function') return session.getSteeringMessages().length > 0;
+        return Boolean(agent.steeringQueue?.hasItems?.());
+      };
+      const clearSteerTimer = () => {
+        if (steerDebounceTimer) {
+          clearTimeout(steerDebounceTimer);
+          steerDebounceTimer = null;
+        }
+      };
+      const triggerSteerCancel = () => {
+        // 추론 중이거나 터미널(run_command)만 실행 중일 때는 즉시 취소한다. 위임·기타 비-터미널 도구는 완료를 기다린다.
+        if (steerCancelRequested || !promptInFlight || !client || unfinishedNonTerminalToolCount() > 0 || hasPendingDetached()) return false;
+        clearSteerTimer();
+        steerCancelRequested = true;
+        steerAfterTools = false;
+        trace('agy_main.steer_cancel', { hasContext: agySessionHasContext, activeTools: unfinishedToolCount() });
+        const cancelCall = typeof client.cancelPrompt === 'function'
+          ? client.cancelPrompt({ graceMs: steerCancelGraceMs })
+          : Promise.resolve(client.close()).then(() => ({ cancelled: true, settled: false, closed: true }));
+        steerCancelPromise = Promise.resolve(cancelCall).catch(() => ({ cancelled: true, settled: false, closed: true }));
+        return true;
+      };
+      const scheduleSteerAfterTools = (immediateChunk = false) => {
+        if (!steerAfterTools || steerCancelRequested || !promptInFlight) return;
+        if (!hasQueuedSteering()) {
+          steerAfterTools = false;
+          clearSteerTimer();
+          return;
+        }
+        if (unfinishedNonTerminalToolCount() > 0 || hasPendingDetached()) return;
+        if (immediateChunk || steerAfterToolsDebounceMs <= 0) {
+          triggerSteerCancel();
+          return;
+        }
+        clearSteerTimer();
+        steerDebounceTimer = setTimeout(() => {
+          steerDebounceTimer = null;
+          if (steerAfterTools && !steerCancelRequested && promptInFlight && unfinishedNonTerminalToolCount() === 0 && !hasPendingDetached() && hasQueuedSteering()) {
+            triggerSteerCancel();
+          }
+        }, steerAfterToolsDebounceMs);
+        steerDebounceTimer.unref?.();
+      };
+
+      activeTurnControl = {
+        hasActiveTools: () => unfinishedToolCount() > 0,
+        requestSteer({ immediate = true } = {}) {
+          if (steerCancelRequested) return { applied: true, mode: 'cancelling' };
+          if (immediate && promptInFlight && unfinishedNonTerminalToolCount() === 0 && !hasPendingDetached()) {
+            if (triggerSteerCancel()) return { applied: true, mode: 'immediate' };
+          }
+          steerAfterTools = true;
+          if (promptInFlight && unfinishedNonTerminalToolCount() === 0 && !hasPendingDetached()) {
+            scheduleSteerAfterTools(false);
+          }
+          return { applied: true, mode: 'after_tools' };
+        },
+        clearSteerPending() {
+          steerAfterTools = false;
+          clearSteerTimer();
+        },
+      };
 
       const ensureAssistantStarted = async () => {
         if (assistantStarted) return;
@@ -811,7 +987,7 @@ export function installAgyMain({
       };
 
       // 턴을 닫는다. 열린 메시지가 없는데 알릴 것이 있으면(중단, 오류, 글이 하나도 없던 턴, 명령 차단으로 끊긴 턴) 메시지를 하나 연다.
-      const endTurn = async ({ stopReason, errorMessage, rawAcpUsage, effectiveContextTokens = 0, placeholder = '' }) => {
+      const endTurn = async ({ stopReason, errorMessage, rawAcpUsage, effectiveContextTokens = 0, placeholder = '', keepLiveContext = false }) => {
         const willEmitMessageEnd = assistantStarted || stopReason !== 'stop' || !finishedMessages.length || !!placeholder;
         if (!assistantStarted && (stopReason !== 'stop' || !finishedMessages.length || placeholder)) {
           assistantMessage.content.push({ type: 'text', text: placeholder });
@@ -843,6 +1019,7 @@ export function installAgyMain({
           }
         }
         policy.persistCliTurn(last, 'agy');
+        if (keepLiveContext && client?.running) agySessionHasContext = true;
         if (agySessionHasContext) {
           lastSyncedMessage = last;
           const sid = client?.sessionId || lastPersistedSessionId;
@@ -856,6 +1033,7 @@ export function installAgyMain({
                   piSessionId: piSessionIdOf(session),
                   cwd,
                   promptHash: currentPromptHash,
+                  group: check.group || 'gemini',
                   syncedTimestamp: last.timestamp,
                 });
               } catch {}
@@ -903,30 +1081,66 @@ export function installAgyMain({
         }
         if (kind === 'agent_message_chunk' && update.content?.type === 'text') {
           if (update.content.text?.trim()) unansweredBlocks.length = 0;
-          enqueue(() => appendBlockDelta('text', 'text', 'text_delta', update.content.text));
+          enqueue(async () => {
+            await appendBlockDelta('text', 'text', 'text_delta', update.content.text);
+            if (steerAfterTools && unfinishedNonTerminalToolCount() === 0 && !hasPendingDetached()) scheduleSteerAfterTools(true);
+          });
           return;
         }
         if (kind === 'agent_thought_chunk' && update.content?.type === 'text') {
-          enqueue(() => appendBlockDelta('thinking', 'thinking', 'thinking_delta', update.content.text));
+          enqueue(async () => {
+            await appendBlockDelta('thinking', 'thinking', 'thinking_delta', update.content.text);
+            if (steerAfterTools && unfinishedNonTerminalToolCount() === 0 && !hasPendingDetached()) scheduleSteerAfterTools(true);
+          });
           return;
         }
         if (kind === 'tool_call' || kind === 'tool_call_update') {
           const toolCallId = update.toolCallId || `acp-${crypto.randomUUID()}`;
+          const hasName = typeof update.name === 'string' && update.name.trim().length > 0;
           const toolName = normalizeAcpToolName(update.name);
           const args = normalizeAcpToolArgs(update.args ?? update.rawInput);
           const status = update.status;
+          const toolKind = update.kind;
           enqueue(async () => {
             if (!startedTools.has(toolCallId)) {
+              clearSteerTimer();
               await closeAssistant();
               emittedAssistantOrTool = true;
-              startedTools.set(toolCallId, { toolName, startedAt: Date.now(), ended: false });
+              startedTools.set(toolCallId, { toolName, kind: toolKind, args, startedAt: Date.now(), ended: false });
               await agent.processEvents({ type: 'tool_execution_start', toolCallId, toolName, args });
+            } else {
+              const existing = startedTools.get(toolCallId);
+              if (!existing.ended) {
+                let metaChanged = false;
+                if (hasName && existing.toolName === 'tool' && toolName !== 'tool') {
+                  existing.toolName = toolName;
+                  metaChanged = true;
+                }
+                if (toolKind && !existing.kind) {
+                  existing.kind = toolKind;
+                  metaChanged = true;
+                }
+                if (Object.keys(args).length && (!existing.args || !Object.keys(existing.args).length)) {
+                  existing.args = args;
+                  metaChanged = true;
+                }
+                if (metaChanged) {
+                  try { onToolMetadata({ toolCallId, toolName: existing.toolName, kind: existing.kind, args: existing.args }); } catch {}
+                  if (steerAfterTools && unfinishedNonTerminalToolCount() === 0 && !hasPendingDetached()) scheduleSteerAfterTools(true);
+                }
+              }
             }
             const tracked = startedTools.get(toolCallId);
             if (!tracked.ended && (status === 'completed' || status === 'failed' || status === 'error' || status === 'cancelled')) {
               tracked.ended = true;
               const isError = status !== 'completed';
               const text = acpToolOutput(update);
+              completedToolsInTurn.push({
+                toolName: tracked.toolName,
+                command: tracked.args?.command || tracked.args?.CommandLine || '',
+                output: String(text || '').slice(0, 600),
+                isError,
+              });
               await agent.processEvents({
                 type: 'tool_execution_end',
                 toolCallId,
@@ -936,14 +1150,21 @@ export function installAgyMain({
                 durationMs: Date.now() - tracked.startedAt,
               });
               if (!isError && ['write', 'edit'].includes(tracked.toolName)) onFilesChanged();
+              if (steerAfterTools && unfinishedNonTerminalToolCount() === 0 && !hasPendingDetached()) scheduleSteerAfterTools(false);
             }
           });
         }
       };
 
+      const initialSteer = !runOptions?.skipInitialSteeringPoll && agent.steeringQueue?.hasItems?.()
+        ? agent.steeringQueue.drain()
+        : [];
+      const turnMessages = initialSteer.length ? [...messages, ...initialSteer] : messages;
+
       await agent.processEvents({ type: 'agent_start' });
       await agent.processEvents({ type: 'turn_start' });
-      for (const msg of messages) {
+      const messagesToEmit = appendUserMessages ? turnMessages : initialSteer;
+      for (const msg of messagesToEmit) {
         await agent.processEvents({ type: 'message_start', message: msg });
         await agent.processEvents({ type: 'message_end', message: msg });
       }
@@ -952,13 +1173,20 @@ export function installAgyMain({
       signal.addEventListener('abort', onTurnAbort, { once: true });
 
       try {
+        // Gemini와 3p(Anthropic) 묶음을 오갈 때는 ACP 세션을 안전하게 분리해 앞선 대화를 머리말로 인계한다.
+        if (client?.running && lastClientGroup && check.group && lastClientGroup !== check.group) {
+          clearClientState('group_switched');
+        }
         const hadLiveClient = !!client?.running;
         const syncedIndex = hadLiveClient && lastSyncedMessage ? priorMessages.lastIndexOf(lastSyncedMessage) : -1;
+        // 바깥 래퍼(Claude CLI)·/retry·확장이 턴을 처리해 priorMessages 꼬리가 늘어난 경우도 감지한다.
+        const hasExternalTail = !!(hadLiveClient && lastSyncedMessage && priorMessages.at(-1) !== lastSyncedMessage);
         // 살아 있는 AGY 세션에서 이전 동기화 지점을 못 찾으면(분기 이탈·외부 세션 교체) 중복 문맥을 막기 위해 먼저 리셋한다.
-        if (hadLiveClient && !agySessionHasContext && syncedIndex < 0) {
+        if (hadLiveClient && (!agySessionHasContext || hasExternalTail) && syncedIndex < 0) {
           clearClientState('context_diverged');
         }
-        let { client: acp, resumeCandidate, useGlobalMcp, toolsListBefore } = await ensureClient(check.executable, { priorMessages });
+        let { client: acp, resumeCandidate, useGlobalMcp, toolsListBefore } = await ensureClient(check.executable, { priorMessages, group: check.group });
+        lastClientGroup = check.group ?? null;
         if ((resumeCandidate || useGlobalMcp) && typeof acp.ensureSession === 'function') {
           await acp.ensureSession({ model: check.modelId, thinkingLevel: check.thinkingLevel, mode: 'default' });
         }
@@ -972,7 +1200,8 @@ export function installAgyMain({
             await acp.close?.();
             client = null;
             globalMcpFallback = true;
-            ({ client: acp, resumeCandidate } = await ensureClient(check.executable, { priorMessages }));
+            ({ client: acp, resumeCandidate } = await ensureClient(check.executable, { priorMessages, group: check.group }));
+            lastClientGroup = check.group ?? null;
             if (resumeCandidate && typeof acp.ensureSession === 'function') {
               await acp.ensureSession({ model: check.modelId, thinkingLevel: check.thinkingLevel, mode: 'default' });
             }
@@ -993,8 +1222,8 @@ export function installAgyMain({
               if (missed) turnParts.push(missed);
             }
           }
-        } else if (!agySessionHasContext) {
-          // 살아 있는 AGY 세션으로 폴백·모델 전환 뒤 복귀할 때는 세션을 리셋하지 않고 빠진 네이티브 턴만 이어 붙인다.
+        } else if (!agySessionHasContext || hasExternalTail) {
+          // 살아 있는 AGY 세션으로 폴백·모델 전환·외부 CLI 턴 뒤 복귀할 때는 세션을 리셋하지 않고 빠진 턴만 이어 붙인다.
           const prior = syncedIndex >= 0
             ? buildPriorContextPreface(priorMessages.slice(syncedIndex + 1), { header: 'Conversation turns handled outside AGY since your last reply:' })
             : buildPriorContextPreface(priorMessages);
@@ -1002,21 +1231,30 @@ export function installAgyMain({
         }
         const extra = getTurnPreface();
         if (extra) turnParts.push(extra);
-        const promptBlocks = toAcpPromptBlocks(messages, { preface: turnParts.join('\n\n') });
+        if (pendingDetachedPreface) {
+          turnParts.push(pendingDetachedPreface);
+          pendingDetachedPreface = '';
+        }
+        const promptBlocks = toAcpPromptBlocks(turnMessages, { preface: turnParts.join('\n\n') });
 
-        onStatus(agyMainStatusText({ runtimeDir, model: check.modelId, thinkingLevel: check.thinkingLevel, reserveRatio, now: now() }));
+        onStatus(agyMainStatusText({ runtimeDir, provider: check.provider, model: check.modelId, thinkingLevel: check.thinkingLevel, requestedThinkingLevel: check.requestedThinkingLevel, reserveRatio, now: now() }));
         let promptResult;
         for (let blocks = promptBlocks, guardContinuations = 0, detachedContinuations = 0; ; ) {
-          promptResult = await acp.prompt({
-            promptBlocks: blocks,
-            model: check.modelId,
-            thinkingLevel: check.thinkingLevel,
-            signal,
-          });
+          promptInFlight = true;
+          try {
+            promptResult = await acp.prompt({
+              promptBlocks: blocks,
+              model: check.modelId,
+              thinkingLevel: check.thinkingLevel,
+              signal,
+            });
+          } finally {
+            promptInFlight = false;
+          }
           await queue;
           agySessionHasContext = true;
           usage = addAcpUsage(usage, promptResult?.usage);
-          if (promptResult?.stopReason !== 'end_turn' || signal.aborted) break;
+          if (steerCancelRequested || promptResult?.stopReason !== 'end_turn' || signal.aborted) break;
           if (unansweredBlocks.length) {
             if (guardContinuations < MAX_GUARD_CONTINUATIONS) {
               guardContinuations++;
@@ -1036,38 +1274,39 @@ export function installAgyMain({
             detachedContinuations++;
             trace('agy_main.detached_await', { round: detachedContinuations, tools: pendingDetached.map(e => e.toolName) });
             onStatus('AGY 구독 · 위임 워커 완료 대기 중 · Esc로 중단');
-            const completed = await bridge.awaitDetached(signal);
-            onStatus(agyMainStatusText({ runtimeDir, model: check.modelId, thinkingLevel: check.thinkingLevel, reserveRatio, now: now() }));
+            try { onDetachedChange(true); } catch {}
+            let completed = [];
+            try {
+              completed = await bridge.awaitDetached(signal);
+            } finally {
+              try { onDetachedChange(false); } catch {}
+              onStatus(agyMainStatusText({ runtimeDir, provider: check.provider, model: check.modelId, thinkingLevel: check.thinkingLevel, requestedThinkingLevel: check.requestedThinkingLevel, reserveRatio, now: now() }));
+            }
             if (!completed.length || signal.aborted) break;
+            if (steerAfterTools && hasQueuedSteering()) {
+              pendingDetachedPreface = detachedContinuationPrompt(completed);
+              steerCancelRequested = true;
+              break;
+            }
             blocks = [{ type: 'text', text: detachedContinuationPrompt(completed) }];
             continue;
           }
           break;
         }
 
-        // 끝나지 않은 도구 호출이 남아 있으면 닫는다.
-        for (const [toolCallId, tracked] of startedTools.entries()) {
-          if (!tracked.ended) {
-            tracked.ended = true;
-            await agent.processEvents({
-              type: 'tool_execution_end',
-              toolCallId,
-              toolName: tracked.toolName,
-              result: { content: [{ type: 'text', text: '' }] },
-              isError: false,
-              durationMs: Date.now() - tracked.startedAt,
-            });
-          }
-        }
+        if (steerCancelPromise) await steerCancelPromise;
+        // 끝나지 않은 도구 호출이 남아 있으면 닫는다(스티어링/취소로 끊긴 경우 오류 상태로 마감).
+        await closeUnfinishedTools(steerCancelRequested || signal.aborted);
 
         // 턴 종료 전에 남은 분리 호출이 있으면 정착까지 기다려 triad.collecting·closeReason 상태를 맞춘다.
-        await bridge?.abortTurnCalls?.();
+        if (signal.aborted || !hasPendingDetached()) await bridge?.abortTurnCalls?.();
         const effectiveContextTokens = contextTokens || lastKnownContextTokens;
         await endTurn({
-          stopReason: promptResult?.stopReason === 'cancelled' || signal.aborted ? 'aborted' : 'stop',
+          stopReason: promptResult?.stopReason === 'cancelled' || steerCancelRequested || signal.aborted ? 'aborted' : 'stop',
           rawAcpUsage: usage,
           effectiveContextTokens,
           placeholder: [...new Set(unansweredBlocks.map(b => b.verdict?.message).filter(Boolean))].join('\n'),
+          keepLiveContext: steerCancelRequested && !!client?.running,
         });
 
         try { forgetAgyExhausted(runtimeDir, check.agyId); } catch {}
@@ -1075,15 +1314,38 @@ export function installAgyMain({
         // 주간 잔여량을 백그라운드로 갱신해 20% 미만이 되면 다음 턴부터 자동으로 기존 연결로 인계한다.
         try {
           Promise.resolve(refreshUsage?.({ exe: check.executable, runtimeDir, reserveRatio })).then(() => {
-            const reserve = agyWeeklyReserveBlock(runtimeDir, { now: now(), reserveRatio });
-            onStatus(reserve ? agyFallbackLabel(reserve) : agyMainStatusText({ runtimeDir, model: check.modelId, thinkingLevel: check.thinkingLevel, reserveRatio, now: now() }));
+            const reserve = agyWeeklyReserveBlock(runtimeDir, { now: now(), reserveRatio, model: check.agyId });
+            onStatus(reserve ? agyFallbackLabel(reserve) : agyMainStatusText({ runtimeDir, provider: check.provider, model: check.modelId, thinkingLevel: check.thinkingLevel, requestedThinkingLevel: check.requestedThinkingLevel, reserveRatio, now: now() }));
           }).catch(() => {});
         } catch {}
       } catch (error) {
         await queue;
-        await bridge?.abortTurnCalls?.();
+        if (steerCancelPromise) await steerCancelPromise;
+        if (signal.aborted || !hasPendingDetached()) await bridge?.abortTurnCalls?.();
         const effectiveContextTokens = contextTokens || lastKnownContextTokens;
+        if (steerCancelRequested) {
+          await closeUnfinishedTools(true);
+          const stillRunning = !!client?.running;
+          if (!stillRunning) {
+            client = null;
+            agySessionHasContext = false;
+            if (completedToolsInTurn.length) {
+              const summary = completedToolsInTurn
+                .map(item => `[${item.toolName}${item.command ? ` (${item.command})` : ''}${item.isError ? ' · error' : ''}]\n${item.output || '(no output)'}`)
+                .join('\n\n');
+              pendingDetachedPreface = [pendingDetachedPreface, 'Tool results completed just before the user steered this turn:\n' + summary].filter(Boolean).join('\n\n');
+            }
+          }
+          await endTurn({
+            stopReason: 'aborted',
+            rawAcpUsage: usage,
+            effectiveContextTokens: usage || contextTokens ? effectiveContextTokens : 0,
+            keepLiveContext: stillRunning,
+          });
+          return;
+        }
         if (signal.aborted || error?.name === 'AbortError') {
+          await closeUnfinishedTools(true);
           await endTurn({ stopReason: 'aborted', rawAcpUsage: usage, effectiveContextTokens: usage || contextTokens ? effectiveContextTokens : 0 });
           return;
         }
@@ -1106,6 +1368,8 @@ export function installAgyMain({
         // 이미 일부 출력이 나간 뒤 끊긴 경우에만 오류로 마무리한다.
         await endTurn({ stopReason: 'error', errorMessage: error.message, rawAcpUsage: usage, effectiveContextTokens: usage || contextTokens ? effectiveContextTokens : 0 });
       } finally {
+        clearSteerTimer();
+        activeTurnControl = null;
         signal.removeEventListener('abort', onTurnAbort);
         currentUpdateHandler = null;
         currentGuardBlockHandler = null;
@@ -1115,36 +1379,61 @@ export function installAgyMain({
     });
 
     if (fallbackResult) {
+      if (runOptions.onFallback) {
+        agySessionHasContext = false;
+        await runOptions.onFallback(fallbackResult);
+        return { handled: false, fallbackResult };
+      }
       onStatus(agyFallbackLabel(fallbackResult));
       // 사용자 메시지는 이미 agent.state.messages에 들어갔으므로 runContinuation으로 바로 기존 Pi 런타임(Copilot → Vertex)을 이어간다.
       agySessionHasContext = false;
       await originalRunContinuation();
     }
+    return { handled: true };
   }
 
   agent.runPromptMessages = async (messages, options = {}) => {
-    const check = isEligible();
+    const check = await verify3pUsageIfNeeded(isEligible());
     if (!check.ok) {
       if (check.result) onStatus(agyFallbackLabel(check.result));
       else if (check.reason === 'missing') onStatus('AGY 실행 파일 없음 · 기존 연결 사용');
-      else onStatus(undefined);
+      else if (agent.state.model?.provider !== 'anthropic') onStatus(undefined);
       // Pi 네이티브 경로로 실행되면 다음 AGY 재진입 시 문맥을 다시 동기화한다.
       agySessionHasContext = false;
+      pendingDetachedPreface = '';
       return originalRunPromptMessages(messages, options);
     }
-    return runTurnWithAgy(messages, check);
+    return runTurnWithAgy(messages, check, options);
   };
 
   agent.runContinuation = async () => {
     const last = agent.state.messages.at(-1);
-    const check = isEligible();
+    const check = await verify3pUsageIfNeeded(isEligible());
     // /triad의 beforeSettle 알림(custom 메시지) 등 AGY 세션에서 이어가야 하는 연속 턴은 같은 AGY ACP 세션으로 보낸다.
     if (!check.ok || !agySessionHasContext || !last || !['user', 'custom'].includes(last.role)) {
       agySessionHasContext = false;
       return originalRunContinuation();
     }
-    return runTurnWithAgy([last], check);
+    return runTurnWithAgy([last], check, {
+      appendUserMessages: false,
+      priorMessages: agent.state.messages.slice(0, -1),
+    });
   };
+
+  // 바깥 래퍼(Claude CLI)가 출력 없이 조기 실패했을 때, 이미 agent.state.messages에 들어간 사용자 메시지를
+  // 중복 삽입·중복 머리말 없이 AGY 3p로 이어받는다.
+  async function runHandoff(turnMessages, { priorMessages, onFallback } = {}) {
+    const check = await verify3pUsageIfNeeded(isEligible());
+    if (!check.ok) {
+      return { handled: false, reason: check.reason, result: check.result };
+    }
+    return runTurnWithAgy(turnMessages, check, {
+      appendUserMessages: false,
+      skipInitialSteeringPoll: true,
+      priorMessages,
+      onFallback,
+    });
+  }
 
   // 시작 시 주간 할당량이 오래됐으면 백그라운드로 한 번 확인해 상태줄과 20% 가드를 최신화한다.
   if (enabled && exe()) {
@@ -1152,18 +1441,24 @@ export function installAgyMain({
       Promise.resolve(refreshUsage?.({ exe: exe(), runtimeDir, reserveRatio })).then(() => {
         if (disposed) return;
         const model = agent.state.model;
-        const thinkingLevel = agent.state.thinkingLevel || 'high';
-        if (!model || !agyModelId(model.id, thinkingLevel) || !AGY_MAIN_PROVIDERS.includes(model.provider)) return;
-        const reserve = agyWeeklyReserveBlock(runtimeDir, { now: now(), reserveRatio });
-        onStatus(reserve ? agyFallbackLabel(reserve) : agyMainStatusText({ runtimeDir, model: model.id, thinkingLevel, reserveRatio, now: now() }));
+        const requestedThinkingLevel = agent.state.thinkingLevel || 'high';
+        const target = resolveAgyMainTarget(model, requestedThinkingLevel);
+        if (!target) return;
+        const reserve = agyWeeklyReserveBlock(runtimeDir, { now: now(), reserveRatio, model: target.agyId });
+        onStatus(reserve ? agyFallbackLabel(reserve) : agyMainStatusText({ runtimeDir, provider: model.provider, model: target.modelId, thinkingLevel: target.thinkingLevel, requestedThinkingLevel: target.requestedThinkingLevel, reserveRatio, now: now() }));
       }).catch(() => {});
     } catch {}
   }
 
   return {
     get active() { return active; },
+    hasPendingDetached,
+    hasActiveTools: () => (activeTurnControl?.hasActiveTools() ?? false) || hasPendingDetached(),
+    requestSteer: opts => (active && activeTurnControl ? activeTurnControl.requestSteer(opts) : { applied: false, reason: 'inactive' }),
+    clearSteerPending: () => { activeTurnControl?.clearSteerPending?.(); },
     rawUsageOf: message => policy.rawUsageOf(message),
     resetSession,
+    runHandoff,
     async dispose() {
       disposed = true;
       unregisterWrapper();

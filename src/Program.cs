@@ -13,6 +13,8 @@ record Snapshot(int SchemaVersion, string? ReviewedAt, string? SourceSignature, 
 
 static class Program
 {
+    internal const int DefaultVisibleActions = 3;
+    internal const int MaxSectionActions = 10;
     internal static MonitorPipe? Pipe;
     internal static readonly JsonSerializerOptions Json = new() { PropertyNameCaseInsensitive = true,
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase, WriteIndented = true };
@@ -63,7 +65,7 @@ static class Program
         var snapshot = JsonSerializer.Deserialize<Snapshot>(text, Json) ?? throw new InvalidDataException();
         // 손으로 쓰는 파일이 통과하게 꼭 있어야 하는 값은 schemaVersion, userActions, 항목의 project·action뿐이다. 나머지는 있으면 검사한다.
         var agent = snapshot.CodexActions ?? [];
-        if (snapshot.SchemaVersion != 1 || snapshot.UserActions is null || snapshot.UserActions.Length > 3 || agent.Length > 3 ||
+        if (snapshot.SchemaVersion != 1 || snapshot.UserActions is null || snapshot.UserActions.Length > MaxSectionActions || agent.Length > MaxSectionActions ||
             (snapshot.ReviewedAt is not null && !IsoTime(snapshot.ReviewedAt)))
             throw new InvalidDataException("Invalid priority snapshot");
         static bool Absent(string? value) => value is null;
@@ -96,8 +98,11 @@ static class Program
         var priority = empty with { UserActions = [action] };
         if (Parse(JsonSerializer.Serialize(priority, Json)).UserActions[0].Status != "decision")
             throw new Exception("Action round-trip failed");
+        var tenActions = Enumerable.Repeat(action, MaxSectionActions).ToArray();
+        if (Parse(JsonSerializer.Serialize(priority with { UserActions = tenActions, CodexActions = tenActions }, Json)).UserActions.Length != MaxSectionActions)
+            throw new Exception("Up to 10 actions must be accepted");
         rejected = false;
-        try { Parse(JsonSerializer.Serialize(priority with { UserActions = [action, action, action, action] }, Json)); } catch { rejected = true; }
+        try { Parse(JsonSerializer.Serialize(priority with { UserActions = [..tenActions, action] }, Json)); } catch { rejected = true; }
         if (!rejected) throw new Exception("Too many actions accepted");
         // 손으로 쓴 파일: 꼭 있어야 하는 값만 적어도 읽히고, 상태는 '다음 작업'이 된다. 있는 값은 지금처럼 검사한다.
         var minimal = Parse("{\"schemaVersion\":1,\"userActions\":[{\"project\":\"집\",\"action\":\"세금 신고\"}]}");
@@ -117,7 +122,7 @@ static class Program
             "{\"schemaVersion\":1,\"userActions\":[null]}",
             "{\"schemaVersion\":1,\"reviewedAt\":\"어제\",\"userActions\":[]}",
             "{\"schemaVersion\":1,\"reviewedAt\":\"09:00\",\"userActions\":[]}",
-            "{\"schemaVersion\":1,\"userActions\":[],\"codexActions\":[{\"project\":\"a\",\"action\":\"b\"},{\"project\":\"a\",\"action\":\"b\"},{\"project\":\"a\",\"action\":\"b\"},{\"project\":\"a\",\"action\":\"b\"}]}",
+            "{\"schemaVersion\":1,\"userActions\":[],\"codexActions\":[" + string.Join(",", Enumerable.Repeat("{\"project\":\"a\",\"action\":\"b\"}", MaxSectionActions + 1)) + "]}",
             "{\"schemaVersion\":1,\"userActions\":[{\"project\":\"집\",\"action\":\"a\",\"confidence\":\"sure\"}]}",
             "{\"schemaVersion\":1,\"userActions\":[{\"project\":\"집\",\"action\":\"a\",\"evidence\":\"\"}]}",
             "{\"schemaVersion\":1,\"userActions\":[{\"project\":\"집\",\"action\":\"a\",\"projectPath\":\"\"}]}",
@@ -151,7 +156,7 @@ static class Program
     static void PrintSettings(string root)
     {
         var settings=WidgetSettings.Read(root);var ade=AdeIntegration.Read(root,settings);
-        Console.WriteLine(JsonSerializer.Serialize(new{settings.SettingsDir,settings.RuntimeDir,settings.Port,settings.Font,fontFamily=settings.FontFamily(),settings.Monitor,settings.TodoSource,usage=settings.UsageRows,taskbar=settings.TaskbarConfig,screens=WidgetScreen.Current(),
+        Console.WriteLine(JsonSerializer.Serialize(new{settings.SettingsDir,settings.RuntimeDir,settings.Port,settings.Font,fontFamily=settings.FontFamily(),settings.Monitor,settings.TodoSource,settings.TodoCloudFolder,usage=settings.UsageRows,taskbar=settings.TaskbarConfig,screens=WidgetScreen.Current(),
             ade=ade is null?null:new{ade.AppRoot,ade.Launcher,ade.MonitorUrl,ade.RuntimeDir,source=File.Exists(Path.Combine(root,"data","ade-integration.json"))?"data/ade-integration.json":"settings"}},Json));
     }
     static void ProbeTaskbar(string root)
@@ -196,11 +201,17 @@ sealed partial class Widget : Form
     readonly string fontFamily;
     readonly string? monitorChoice;
     // 할 일 파일(없으면 할 일 영역을 그리지 않는다)과 보일 사용량 줄. 둘 다 설정에서 온다.
+    readonly string? settingsDir;
     readonly string? todoPath;
+    readonly string? todoCloudFolder;
+    readonly bool isolateTodoCloud;
+    readonly HashSet<string> pendingDismissKeys = new(StringComparer.OrdinalIgnoreCase);
     readonly IReadOnlyList<UsageRow> usageRows;
     readonly TaskbarSettings taskbarSettings;
     TaskbarUsageBar? taskbarBar;
+    TodoCloudSync? todoCloudSync;
     ToolStripItem? taskbarMenu;
+    ToolStripMenuItem restoreMenu = null!;
     readonly int previewFullHeight;
     // 할 일 영역이 없을 때의 논리 높이. 할 일이 있으면 null이고 작업 영역 전체 높이를 쓴다.
     int? fitHeight;
@@ -228,7 +239,7 @@ sealed partial class Widget : Form
     EventHandler? displayChanged;
     Microsoft.Win32.UserPreferenceChangedEventHandler? preferenceChanged;
     Microsoft.Win32.SessionSwitchEventHandler? sessionChanged;
-    readonly List<(Rectangle Rect, ActionItem Item)> clickable = [];
+    readonly List<(Rectangle Rect, string Section, ActionItem Item)> clickable = [];
 
     // settingsOverride는 검사가 설정 파일 없이 할 일 출처와 사용량 줄을 줄 때 쓴다.
     public Widget(string root, bool preview, string? dataDirectory = null, int? previewHeight = null, float previewScale = 1, WidgetSettings? settingsOverride = null)
@@ -238,8 +249,11 @@ sealed partial class Widget : Form
         WidgetSettings? settings=settingsOverride;
         if(settings is null)try{settings=WidgetSettings.Read(root);}catch(InvalidDataException error){settings=null;settingsError=error.Message;}
         fontFamily=settings?.FontFamily()??WidgetSettings.Family(null);monitorChoice=settings?.Monitor;
-        // --data-directory를 주면(렌더와 검사) 그 폴더의 priorities.json이 설정의 출처보다 먼저다.
-        todoPath=settingsOverride is null&&dataDirectory is not null?Path.Combine(data,"priorities.json"):settings?.TodoSource;
+        settingsDir=settings?.SettingsDir;
+        // --data-directory를 주면(렌더와 검사) 그 폴더의 priorities.json이 설정의 출처보다 먼저고 클라우드/Worker 내보내기도 차단한다.
+        isolateTodoCloud=settingsOverride is null&&dataDirectory is not null;
+        todoPath=isolateTodoCloud?Path.Combine(data,"priorities.json"):settings?.TodoSource;
+        todoCloudFolder=isolateTodoCloud?null:settings?.TodoCloudFolder;
         usageRows=settings?.UsageRows??[];
         taskbarSettings=settings?.TaskbarConfig??new();
         var screen=preview?WidgetScreen.Pick(null):WidgetScreen.Pick(monitorChoice);
@@ -262,20 +276,48 @@ sealed partial class Widget : Form
         ClientSize = new Size(S(DesignWidth), preview ? S(previewFullHeight) : area.Height);
         Location = new Point(area.Right - Width, area.Top);
         var menu = new ContextMenuStrip();
+        var moveProjectMenu=menu.Items.Add("프로젝트로 이동");
+        moveProjectMenu.Visible=false;
+        moveProjectMenu.Click+=(_,_)=>{if(moveProjectMenu.Tag is ActionItem item)OpenTaskPiSession(item);};
+        var completeMenu=menu.Items.Add("완료 처리(목록에서 숨기기)");
+        completeMenu.Visible=false;
+        completeMenu.Click+=(_,_)=>{if(completeMenu.Tag is ValueTuple<string,ActionItem> target)DismissCard(target.Item1,target.Item2);};
         var projectMenu=menu.Items.Add("이 프로젝트를 ADE에서 보기");
         projectMenu.Visible=false;
         projectMenu.Click+=(_,_)=>{if(projectMenu.Tag is ActionItem item)OpenProjectMonitor(item);};
+        var folderMenu=menu.Items.Add("프로젝트 폴더 열기");
+        folderMenu.Visible=false;
+        folderMenu.Click+=(_,_)=>{
+            if(folderMenu.Tag is ActionItem item&&item.ProjectPath is { } folder){
+                if(Directory.Exists(folder))Process.Start(new ProcessStartInfo(folder){UseShellExecute=true});
+                else tip.Show("프로젝트 폴더를 찾을 수 없습니다.\n"+folder,this,PointToClient(Cursor.Position),6000);
+            }
+        };
+        var cardSeparator=new ToolStripSeparator{Visible=false};
+        menu.Items.Add(cardSeparator);
+        bool menuOpenedFromWidget=false,menuFromTray=false;
         menu.Opening+=(_,_)=>{
+            menuOpenedFromWidget=!menuFromTray&&ReferenceEquals(menu.SourceControl,this);
+            menuFromTray=false;
             var point=PointToClient(Cursor.Position);
-            var item=Visible&&ClientRectangle.Contains(point)?clickable.FirstOrDefault(t=>t.Rect.Contains(point)).Item:null;
+            var hit=menuOpenedFromWidget&&Visible&&ClientRectangle.Contains(point)?clickable.FirstOrDefault(t=>t.Rect.Contains(point)):default;
+            var item=hit.Item;
+            if(item is not null&&IsActionable(item))SelectTask(hit.Section,item);
+            moveProjectMenu.Tag=item;moveProjectMenu.Visible=IsActionable(item);
+            completeMenu.Tag=item is not null?(hit.Section,item):null;completeMenu.Visible=item is not null;
             projectMenu.Tag=item;projectMenu.Visible=item?.ProjectPath is not null;
+            folderMenu.Tag=item;folderMenu.Visible=item?.ProjectPath is not null;
+            cardSeparator.Visible=item is not null;
             pauseMenu.Visible=todoPath is not null;
+            PopulateRestoreMenu();
             if(taskbarMenu is not null)taskbarMenu.Visible=taskbarBar is not null;
         };
         menu.Items.Add("관제 열기", null, (_, _) => OpenMonitor());
         recentMenu.Enabled=false;menu.Items.Add(recentMenu);
-        menu.Items.Add("작업 시작", null, (_, _) => OpenMonitor("pi"));
+        menu.Items.Add("작업 시작", null, (_, _) => TriggerStartWork(useSelection: menuOpenedFromWidget));
         pauseMenu=menu.Items.Add("할 일 갱신 일시정지 / 재개", null, (_, _) => TogglePause());
+        restoreMenu=new ToolStripMenuItem("숨긴 할 일 복원"){Visible=false};
+        menu.Items.Add(restoreMenu);
         menu.Items.Add("위젯 보이기 / 숨기기", null, (_, _) => { if (Visible) Hide(); else Show(); });
         taskbarMenu=menu.Items.Add("작업 표시줄 위젯 보이기 / 숨기기", null, (_, _) => taskbarBar?.ToggleUserVisible());
         menu.Items.Add("폴더 열기", null, (_, _) => Process.Start(new ProcessStartInfo(root) { UseShellExecute = true }));
@@ -286,11 +328,12 @@ sealed partial class Widget : Form
         {
             tray.Icon = SystemIcons.Information; tray.Text = "ADE Next";
             tray.ContextMenuStrip = menu; tray.Visible = true;
+            tray.MouseUp += (_, e) => { if (e.Button == MouseButtons.Right) menuFromTray = true; };
             tray.DoubleClick += (_, _) => { Show(); Invalidate(); };
-            Shown += (_, _) => { AttachDesktop(); StartDataWatcher(); };
+            Shown += (_, _) => { AttachDesktop(); StartDataWatcher(); todoCloudSync?.Start(); };
             timer.Tick += (_, _) => EnsurePlacement();
             timer.Start();
-            refreshTimer.Tick += (_, _) => { if (todoWatcher is null) StartTodoWatcher(); LoadSnapshot(); LoadUsage(); LoadPaused(); FitToContent(); Invalidate(); };
+            refreshTimer.Tick += (_, _) => { if (todoWatcher is null) StartTodoWatcher(); LoadSnapshot(); LoadUsage(); LoadPaused(); todoCloudSync?.EnsureWatchersAndFallbackSync(); FitToContent(); Invalidate(); };
             refreshTimer.Start();
             // Monitor, resolution, taskbar and remote-session changes all move the primary work area.
             displayChanged = (_, _) => QueuePlacement();
@@ -305,6 +348,13 @@ sealed partial class Widget : Form
         LoadPaused();
         InitializeDesign();
         InitializeMonitor();
+        if (!preview && todoPath is not null)
+        {
+            todoCloudSync = new TodoCloudSync(
+                root, data, settingsDir, todoPath, todoCloudFolder, isolateTodoCloud,
+                forceReload => PostDataRefresh(snapshotChanged: true, forceSnapshotReload: forceReload),
+                notice => { if (!IsDisposed && IsHandleCreated) try { BeginInvoke((Action)(() => { if (!IsDisposed) tip.Show(notice, this, new Point(16, 16), 5000); })); } catch (InvalidOperationException) { } });
+        }
         FitToContent();
         if (!preview && usageRows.Count > 0 && taskbarSettings.Enabled)
         {
@@ -323,6 +373,67 @@ sealed partial class Widget : Form
         if (File.Exists(path)) { File.Delete(path); paused = false; } else { File.WriteAllText(path, "paused"); paused = true; }
         Invalidate();
     }
+    static string EscapeMenuText(string text) => text.Replace("&", "&&");
+    static string ShortMenuLabel(string project, string action)
+    {
+        var compact = action.Length > 38 ? action[..37].TrimEnd() + "…" : action;
+        return EscapeMenuText($"[{project}] {compact}");
+    }
+    void PopulateRestoreMenu()
+    {
+        restoreMenu.Visible = todoPath is not null;
+        var oldItems = restoreMenu.DropDownItems.Cast<ToolStripItem>().ToArray();
+        restoreMenu.DropDownItems.Clear();
+        foreach (var old in oldItems) old.Dispose();
+        if (todoPath is null) return;
+        var dismissed = TodoCloudSync.ReadDismissed(data, maxCount: 10);
+        if (dismissed.Count == 0)
+        {
+            restoreMenu.Text = "숨긴 할 일 복원 (없음)";
+            restoreMenu.Enabled = false;
+            return;
+        }
+        restoreMenu.Text = $"숨긴 할 일 복원 ({dismissed.Count})";
+        restoreMenu.Enabled = true;
+        foreach (var entry in dismissed)
+        {
+            var key = entry.Key;
+            var item = new ToolStripMenuItem(ShortMenuLabel(entry.Project, entry.Action));
+            item.Click += (_, _) => todoCloudSync?.QueueRestore(key, all: false);
+            restoreMenu.DropDownItems.Add(item);
+        }
+        restoreMenu.DropDownItems.Add(new ToolStripSeparator());
+        var allItem = new ToolStripMenuItem("모두 복원");
+        allItem.Click += (_, _) => todoCloudSync?.QueueRestore(null, all: true);
+        restoreMenu.DropDownItems.Add(allItem);
+    }
+    static string DismissPendingKey(string section, string project, string action)
+        => $"{(section == "에이전트가 이어갈 일" ? "agent" : "user")}::{project.Trim()}::{action.Trim()}";
+    void DismissCard(string section, ActionItem item)
+    {
+        var pendingKey = DismissPendingKey(section, item.Project, item.Action);
+        pendingDismissKeys.Add(pendingKey);
+        // 백그라운드 파일 반영 전에 메모리 스냅샷에서 즉시 제거해 0ms 반응성을 확보한다.
+        if (snapshot is not null)
+        {
+            var nextUser = section == "내가 할 일" ? snapshot.UserActions.Where(x => !ReferenceEquals(x, item)).ToArray() : snapshot.UserActions;
+            var nextAgent = section == "에이전트가 이어갈 일" ? snapshot.CodexActions.Where(x => !ReferenceEquals(x, item)).ToArray() : snapshot.CodexActions;
+            snapshot = snapshot with { UserActions = nextUser, CodexActions = nextAgent };
+            if (snapshot.UserActions.Length <= Program.DefaultVisibleActions) expandUserActions = false;
+            if (snapshot.CodexActions.Length <= Program.DefaultVisibleActions) expandAgentActions = false;
+            SyncSelectedTask();
+            designRevision++;
+            FitToContent();
+            Invalidate();
+        }
+        todoCloudSync?.QueueDismiss(section, item, () =>
+        {
+            if (!IsDisposed && IsHandleCreated)
+            {
+                try { BeginInvoke((Action)(() => pendingDismissKeys.Remove(pendingKey))); } catch (InvalidOperationException) { }
+            }
+        });
+    }
     // 할 일 파일이 있으면 읽는다. 출처가 없거나 파일이 없으면 읽어 둔 할 일을 비워 할 일 영역을 그리지 않는다.
     // 파일이 있는데 읽지 못하면 앞서 읽은 할 일을 두고 알린다.
     void LoadSnapshot()
@@ -333,6 +444,8 @@ sealed partial class Widget : Form
             {
                 if (snapshot is null && readError is null) return;
                 snapshot = null; readError = null; loadedHash = null; lastFileTime = default;
+                expandUserActions = false; expandAgentActions = false;
+                ClearSelectedTask();
                 if (!preview && IsHandleCreated) WriteRuntime();
                 return;
             }
@@ -342,10 +455,23 @@ sealed partial class Widget : Form
             var hash=Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text)));
             if (hash == loadedHash && readError is null && modified == lastFileTime) return;
             var candidate = Program.Parse(text);
+            if (pendingDismissKeys.Count > 0)
+            {
+                candidate = candidate with
+                {
+                    UserActions = candidate.UserActions.Where(x => !pendingDismissKeys.Contains(DismissPendingKey("내가 할 일", x.Project, x.Action))).ToArray(),
+                    CodexActions = candidate.CodexActions.Where(x => !pendingDismissKeys.Contains(DismissPendingKey("에이전트가 이어갈 일", x.Project, x.Action))).ToArray(),
+                };
+            }
             snapshot = candidate; lastFileTime = modified; readError = null;
+            if (candidate.UserActions.Length <= Program.DefaultVisibleActions) expandUserActions = false;
+            if (candidate.CodexActions.Length <= Program.DefaultVisibleActions) expandAgentActions = false;
+            SyncSelectedTask();
             // reviewedAt을 적지 않은 손 파일은 파일을 고친 시각을 보인다.
             snapshotTime = candidate.ReviewedAt is { } reviewed ? DateTimeOffset.Parse(reviewed,System.Globalization.CultureInfo.InvariantCulture,System.Globalization.DateTimeStyles.AssumeLocal) : new DateTimeOffset(modified);
+            var previousHash=loadedHash;
             loadedHash=hash;
+            if (!preview && previousHash is not null && previousHash != hash) todoCloudSync?.NotifyLocalTodoChanged();
             if (!preview && IsHandleCreated) WriteRuntime();
         }
         catch { readError = "할 일 파일을 읽지 못했습니다."; }
@@ -381,10 +507,10 @@ sealed partial class Widget : Form
         }
         catch{}
     }
-    void PostDataRefresh(bool snapshotChanged=false,bool usageChanged=false,bool pausedChanged=false)
+    void PostDataRefresh(bool snapshotChanged=false,bool usageChanged=false,bool pausedChanged=false,bool forceSnapshotReload=false)
     {
         if(IsDisposed||!IsHandleCreated)return;
-        try{BeginInvoke((Action)(()=>{if(IsDisposed)return;if(snapshotChanged)LoadSnapshot();if(usageChanged)LoadUsage();if(pausedChanged)LoadPaused();FitToContent();Invalidate();}));}catch(InvalidOperationException){}
+        try{BeginInvoke((Action)(()=>{if(IsDisposed)return;if(forceSnapshotReload)loadedHash=null;if(snapshotChanged)LoadSnapshot();if(usageChanged)LoadUsage();if(pausedChanged)LoadPaused();FitToContent();Invalidate();}));}catch(InvalidOperationException){}
     }
     void LoadUsage()
     {
@@ -433,6 +559,16 @@ sealed partial class Widget : Form
         path.AddArc(rectangle.Right-diameter,rectangle.Bottom-diameter,diameter,diameter,0,90);
         path.AddArc(rectangle.Left,rectangle.Bottom-diameter,diameter,diameter,90,90); path.CloseFigure();
         using var brush=new SolidBrush(color); g.FillPath(brush,path);
+    }
+    static void DrawRounded(Graphics g,Color color,float width,Rectangle rectangle,int radius)
+    {
+        if(rectangle.Width<=2||rectangle.Height<=2)return;
+        var diameter=Math.Min(radius*2,Math.Min(rectangle.Width,rectangle.Height)); using var path=new GraphicsPath();
+        path.AddArc(rectangle.Left,rectangle.Top,diameter,diameter,180,90);
+        path.AddArc(rectangle.Right-diameter,rectangle.Top,diameter,diameter,270,90);
+        path.AddArc(rectangle.Right-diameter,rectangle.Bottom-diameter,diameter,diameter,0,90);
+        path.AddArc(rectangle.Left,rectangle.Bottom-diameter,diameter,diameter,90,90); path.CloseFigure();
+        using var pen=new Pen(color,width); g.DrawPath(pen,path);
     }
 
     // shortcut: Explorer's desktop host is not a stable public widget API; fall back to a normal window if unavailable.
@@ -522,17 +658,29 @@ sealed partial class Widget : Form
     internal void SaveLayout(string path)
     {
         var firstCard=clickable.Count>0?clickable[0].Rect:Rectangle.Empty;
+        var expandedSections=new List<string>();
+        if(expandUserActions)expandedSections.Add("내가 할 일");
+        if(expandAgentActions)expandedSections.Add("에이전트가 이어갈 일");
+        var interactiveBottom=Math.Max(
+            clickable.Count==0?0:clickable.Max(t=>t.Rect.Bottom),
+            toggleButtons.Count==0?0:toggleButtons.Max(t=>t.Rect.Bottom));
         File.WriteAllText(path, JsonSerializer.Serialize(new {
             width=Width, height=Height,
             titleText=paintedTitle, todoShown=TodoShown, fitHeight,
             userActionIds=snapshot?.UserActions.Select(item=>item.Id).ToArray(),
             codexActionIds=snapshot?.CodexActions.Select(item=>item.Id).ToArray(),
+            selectedActionId=selectedAction?.Id,
+            selectedActionTitle=selectedAction?.Action,
+            selectedSection=selectedTaskKey?.Section,
+            expandedSections=expandedSections.ToArray(),
             reviewBounds=new{top=reviewTimeBounds.Top,bottom=reviewTimeBounds.Bottom},
             reviewText=paintedReviewText,
             drawnSections=drawnSections.ToArray(),
             drawnCardCount=clickable.Count,
+            renderedCardCount,
             firstCardBounds=new{left=firstCard.Left,top=firstCard.Top,right=firstCard.Right,bottom=firstCard.Bottom},
             taskCardsBottom=clickable.Count==0?0:clickable.Max(t=>t.Rect.Bottom),
+            taskInteractiveBottom=interactiveBottom,
             taskViewport=new{top=taskViewport.Top,bottom=taskViewport.Bottom},
             taskContentHeight, taskScroll,
             usageBounds=new{top=usageBounds.Top,bottom=usageBounds.Bottom},
@@ -544,6 +692,7 @@ sealed partial class Widget : Form
             usageTargetBounds=usageTargets.Select(t=>new{left=t.Rect.Left,top=t.Rect.Top,right=t.Rect.Right,bottom=t.Rect.Bottom}).ToArray(),
             usageLinkBounds=usageLinks.Select(t=>new{left=t.Rect.Left,top=t.Rect.Top,right=t.Rect.Right,bottom=t.Rect.Bottom}).ToArray(),
             cardBounds=clickable.Select(t=>new{left=t.Rect.Left,top=t.Rect.Top,right=t.Rect.Right,bottom=t.Rect.Bottom}).ToArray(),
+            toggleButtonBounds=toggleButtons.Select(t=>new{section=t.Section,label=t.Label,left=t.Rect.Left,top=t.Rect.Top,right=t.Rect.Right,bottom=t.Rect.Bottom}).ToArray(),
             monitorButtonBounds=new{left=monitorButton.Left,top=monitorButton.Top,right=monitorButton.Right,bottom=monitorButton.Bottom},
             reviewLeft=reviewTimeBounds.Left, reviewRight=reviewTimeBounds.Right,
             viewportLeft=taskViewport.Left, viewportRight=taskViewport.Right
@@ -589,6 +738,7 @@ sealed partial class Widget : Form
             if (preferenceChanged is not null) Microsoft.Win32.SystemEvents.UserPreferenceChanged -= preferenceChanged;
             if (sessionChanged is not null) Microsoft.Win32.SystemEvents.SessionSwitch -= sessionChanged;
             taskbarBar?.Dispose();
+            todoCloudSync?.Dispose();
             timer.Dispose(); refreshTimer.Dispose(); dataWatcher?.Dispose(); todoWatcher?.Dispose(); tray.Dispose(); tip.Dispose(); foreach (var font in new[]{small,normal,bold,heading,titleFont,captionFont,measureSmall,measureNormal,measureBold,measureHeading,measureTitle,measureCaption}) font.Dispose(); }
         base.Dispose(disposing);
     }
@@ -609,6 +759,8 @@ static class Native
     [DllImport("user32.dll", EntryPoint="SetWindowLongPtrW")] internal static extern IntPtr SetWindowLongPtr(IntPtr window, int index, IntPtr value);
     [DllImport("user32.dll")] internal static extern bool ScreenToClient(IntPtr window, ref Point point);
     [DllImport("user32.dll")] internal static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
+    [DllImport("user32.dll")] internal static extern bool ShowWindow(IntPtr window, int command);
+    [DllImport("user32.dll")] internal static extern bool AllowSetForegroundWindow(int processId);
     internal static IntPtr FindDesktopHost()
     {
         var result = IntPtr.Zero;

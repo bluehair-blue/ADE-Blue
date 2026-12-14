@@ -57,11 +57,11 @@ test('only Gemini 4 Hydrogen and Neon offer xhigh on Vertex, and none offers max
  assert.deepEqual(gemini.models.filter(model=>model.thinkingLevels.includes('max')).map(model=>model.id),[]);
 });
 
-test('Gemini 4 Hydrogen and Neon and GPT-6.2 Astra and Sol are offered, Claude Fable 5.2 stays listed, and the defaults do not move',async()=>{
+test('Gemini 4 Hydrogen and Neon and GPT-6.2 Astra and Sol and GPT-6.3 Astra are offered, Claude Fable 5.2 stays listed, and the defaults do not move',async()=>{
  const catalog=await catalogModels(),group=id=>catalog.find(provider=>provider.id===id),levels=(provider,id)=>group(provider).models.find(model=>model.id===id)?.thinkingLevels;
  // Gemini 4 계열은 minimal을 받지 않는다(실제 요청으로 확인).
  for(const id of ['gemini-4-hydrogen','gemini-4-neon'])assert.deepEqual(levels('gemini',id),['low','medium','high','xhigh'],id);
- for(const id of ['gpt-6.2-astra','gpt-6.2-sol'])assert.deepEqual(levels('gpt',id),levels('gpt','gpt-6.1-sol'),id);
+ for(const id of ['gpt-6.2-astra','gpt-6.2-sol','gpt-6.3-astra'])assert.deepEqual(levels('gpt',id),levels('gpt','gpt-6.1-sol'),id);
  assert.ok(levels('claude','claude-fable-5-2')?.includes('medium'));
  // 연결 목록(검사 설정)의 순서와 기본 모델이다.
  assert.deepEqual(catalog.map(provider=>provider.defaultModel),['gpt-6-astra','gemini-4-argon','claude-opus-5-5','gpt-6.1-sol']);
@@ -69,7 +69,7 @@ test('Gemini 4 Hydrogen and Neon and GPT-6.2 Astra and Sol are offered, Claude F
  const runtime=await createRuntime({runtimeDir:catalogRuntime});
  try{
   // Codex의 창은 Copilot(105만)보다 작다. Copilot에서 Codex로 넘길 때 이 창에 드는지를 본다.
-  for(const [id,window] of [['gpt-6.2-astra',272000],['gpt-6.2-sol',500000]])assert.equal(runtime.getModel('gpt',id).contextWindow,window,id);
+  for(const [id,window] of [['gpt-6.2-astra',272000],['gpt-6.2-sol',500000],['gpt-6.3-astra',272000]])assert.equal(runtime.getModel('gpt',id).contextWindow,window,id);
  }finally{runtime.close();}
 });
 
@@ -84,8 +84,9 @@ test('newer models come first, so the model list shows Gemini 4 Carbon right und
  const catalog=await catalogModels(),listed=id=>catalog.find(provider=>provider.id===id).models.map(model=>model.id);
  assert.deepEqual(listed('gemini').slice(0,5),['gemini-4-argon','gemini-4-carbon','gemini-4-hydrogen','gemini-4-neon','gemini-3.8-flash']);
  assert.equal(listed('gemini').length,14);
- // GPT 목록: GPT-6.2 둘이 맨 위다.
- assert.deepEqual(listed('gpt').slice(0,2).sort(),['gpt-6.2-astra','gpt-6.2-sol']);
+ // GPT 목록: GPT-6.3 Astra가 맨 위, 그 아래 GPT-6.2 둘이다.
+ assert.equal(listed('gpt')[0],'gpt-6.3-astra');
+ assert.deepEqual(listed('gpt').slice(1,3).sort(),['gpt-6.2-astra','gpt-6.2-sol']);
 });
 
 test('the Copilot models Pi does not list yet are offered once the account has them, and none of them duplicates a built-in one',async t=>{
@@ -98,8 +99,8 @@ test('the Copilot models Pi does not list yet are offered once the account has t
  }
  for(const model of added){assert.ok(['openai-completions','openai-responses','anthropic-messages'].includes(model.api),model.id);assert.match(model.baseUrl,/^https:\/\/api\.individual\.githubcopilot\.com$/,model.id);assert.equal(model.headers['Copilot-Integration-Id'],'vscode-chat',model.id);assert.ok(model.contextWindow>=200000&&model.maxTokens>=32000,model.id);}
  const root=fs.mkdtempSync(path.join(os.tmpdir(),'ade-copilot-extra-'));t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
- await new SharedCredentialStore({runtimeDir:root}).modify('github-copilot',async()=>({type:'oauth',refresh:'fake',access:'tid=fake;proxy-ep=proxy.individual.githubcopilot.com',expires:Date.now()+3600_000,availableModelIds:[...added.map(model=>model.id),'gemini-4-argon']}));
+ await new SharedCredentialStore({runtimeDir:root}).modify('github-copilot',async()=>({type:'oauth',refresh:'fake',access:'tid=fake;proxy-ep=proxy.individual.githubcopilot.com',expires:Date.now()+3600_000,availableModelIds:[...added.map(model=>model.id),'gemini-4-neon']}));
  const copilot=(await listProviderModels({runtimeFactory:()=>createRuntime({runtimeDir:root})})).find(provider=>provider.id==='copilot');
- assert.deepEqual(copilot.models.map(model=>model.id).sort(),[...added.map(model=>model.id),'gemini-4-argon'].sort());
+ assert.deepEqual(copilot.models.map(model=>model.id).sort(),[...added.map(model=>model.id),'gemini-4-neon'].sort());
  assert.equal(copilot.models.find(model=>model.id==='claude-opus-4.8-fast').name,'Claude Opus 4.8 (fast mode)');assert.ok(copilot.models.every(model=>model.thinkingLevels.length>0));
 });

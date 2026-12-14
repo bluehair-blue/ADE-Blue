@@ -480,3 +480,284 @@ test('monitor.html shows project & session resume buttons and posts to /api/pi/r
  assert.equal(await page.locator('#project-resume').isVisible(),true);
  assert.deepEqual(errors,[]);
 });
+
+test('POST /api/pi/resume resolves native_session_id, supports onMissing=fresh, blocks cross-project ambiguity, and deduplicates live fresh/starting surfaces',async t=>{
+ const root=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'ade-resume-widget-')));
+ const runtime=path.join(root,'runtime');
+ fs.mkdirSync(path.join(root,'projects','alpha'),{recursive:true});
+ fs.mkdirSync(path.join(root,'projects','beta'),{recursive:true});
+ const launches=[];
+ const alivePids=new Set();
+ const app=await createApp({
+  projects:fixtureProjects(root),runtime,port:0,
+  surfaceOptions:{
+   isAlive:async r=>alivePids.has(r.pid)&&r.startedAt==='alive-ts',
+   launch:async call=>{launches.push(call);},
+  },
+ });
+ t.after(async()=>{await app.close();fs.rmSync(root,{recursive:true,force:true});});
+
+ const health=await (await fetch(app.url+'/api/health')).json();
+ assert.equal(health.piResumeFresh,1);
+
+ const [alpha,beta]=app.library.list();
+ const mainAlpha=await app.team.main(alpha.id,'gpt');
+ const mainBeta=await app.team.main(beta.id,'gpt');
+ const piUuid='01a25a60-3e8b-72f5-b489-f5d0260ca105';
+ const alphaSess=writePiSession(runtime,mainAlpha.id,alpha.path,piUuid,{title:'알파 Pi 작업'});
+ const alphaOlder=writePiSession(runtime,mainAlpha.id,alpha.path,'01a25a60-0000-0000-0000-000000000001',{title:'알파 이전 작업',time:'2026-10-01T00:00:00.000Z'});
+ fs.utimesSync(alphaOlder.file,new Date('2026-10-01T00:00:00.000Z'),new Date('2026-10-01T00:00:00.000Z'));
+
+ // 1) native_session_id(threadId)로 정확한 Pi 세션 이어가기
+ const resNative=await postJson(app.url+'/api/pi/resume',{projectId:alpha.id,threadId:piUuid,onMissing:'fresh'});
+ assert.equal(resNative.status,200);
+ assert.equal(resNative.body.action,'launched');
+ assert.equal(resNative.body.conversationKey,alphaSess.key);
+ assert.equal(resNative.body.freshSession,false);
+ assert.ok(launches.at(-1).args.includes('-ResumeKey'));
+ assert.ok(launches.at(-1).args.includes(alphaSess.key));
+
+ // 1b) 시작 중인 살아있는 표면(resumeKey 일치, sessionFile 미바인딩 상태)은 중복 생성 대신 포커스
+ const startingId=resNative.body.surface.id;
+ alivePids.add(801);
+ fs.writeFileSync(path.join(runtime,'pi-surfaces',startingId+'.json'),JSON.stringify({id:startingId,pid:801,startedAt:'alive-ts',status:'starting',projectId:alpha.id,resumeKey:alphaSess.key}));
+ const resFocusStarting=await postJson(app.url+'/api/pi/resume',{projectId:alpha.id,threadId:piUuid,onMissing:'fresh'});
+ assert.equal(resFocusStarting.status,200);
+ assert.equal(resFocusStarting.body.action,'focused');
+ assert.equal(resFocusStarting.body.conversationKey,alphaSess.key);
+ assert.equal(launches.at(-1).action,'focus');
+
+ // 2) 비-Pi 세션(Claude 등) threadId + onMissing:'fresh' → 기존 최신 Pi 대화가 아니라 새 세션으로 실행
+ const resClaude=await postJson(app.url+'/api/pi/resume',{projectId:alpha.id,threadId:'c7aa8ed9-c6e9-42ef-aac8-b0536f907f58',onMissing:'fresh'});
+ assert.equal(resClaude.status,200);
+ assert.equal(resClaude.body.action,'launched');
+ assert.equal(resClaude.body.conversationKey,null);
+ assert.equal(resClaude.body.freshSession,true);
+ assert.ok(!launches.at(-1).args.includes('-ResumeKey'));
+ assert.match(resClaude.body.message,/연결된 Pi 세션이 없어/);
+
+ // 3) 살아있고 대화가 아직 시작되지 않은 새 Pi 콘솔이 있으면 중복 생성 대신 포커스
+ const freshSurfaceId=resClaude.body.surface.id;
+ const freshConn=await app.externalBridge.connect({projectId:alpha.id,surfaceId:freshSurfaceId});
+ alivePids.add(802);
+ fs.writeFileSync(path.join(runtime,'pi-surfaces',freshSurfaceId+'.json'),JSON.stringify({id:freshSurfaceId,pid:802,startedAt:'alive-ts',status:'ready',projectId:alpha.id,workerId:freshConn.workerId}));
+ const resFocusFresh=await postJson(app.url+'/api/pi/resume',{projectId:alpha.id,onMissing:'fresh'});
+ assert.equal(resFocusFresh.status,200);
+ assert.equal(resFocusFresh.body.action,'focused');
+ assert.equal(resFocusFresh.body.freshSession,true);
+ assert.equal(launches.at(-1).action,'focus');
+
+ // 3b) 해당 새 콘솔에 실제 대화 파일이 생기면 다음 새 세션 요청은 새 탭을 연다
+ const activeFile=writePiSession(runtime,freshConn.workerId,alpha.path,'active-fresh-1',{title:'대화 시작됨'}).file;
+ app.workers.update(app.workers.get(freshConn.workerId),{sessionFile:activeFile});
+ const resSecondFresh=await postJson(app.url+'/api/pi/resume',{projectId:alpha.id,onMissing:'fresh'});
+ assert.equal(resSecondFresh.status,200);
+ assert.equal(resSecondFresh.body.action,'launched');
+ assert.equal(resSecondFresh.body.freshSession,true);
+ assert.notEqual(resSecondFresh.body.surface.id,freshSurfaceId);
+ await app.externalBridge.disconnect(freshConn.connectionId);
+
+ // 4) 타 프로젝트의 threadId: 엄격 모드는 400, onMissing:'fresh'는 요청 프로젝트의 새 세션으로 폴백
+ const resStrictMismatch=await postJson(app.url+'/api/pi/resume',{projectId:beta.id,threadId:piUuid});
+ assert.equal(resStrictMismatch.status,400);
+ const resFallbackMismatch=await postJson(app.url+'/api/pi/resume',{projectId:beta.id,threadId:piUuid,onMissing:'fresh'});
+ assert.equal(resFallbackMismatch.status,200);
+ assert.equal(resFallbackMismatch.body.projectId,beta.id);
+ assert.equal(resFallbackMismatch.body.conversationKey,null);
+ assert.equal(resFallbackMismatch.body.freshSession,true);
+
+ // 5) 같은 native_session_id가 두 프로젝트에 걸쳐 있을 때 projectId 없으면 409, 있으면 정확히 선택
+ const dupUuid='01a25dup-0000-0000-0000-000000000009';
+ const dupAlpha=writePiSession(runtime,mainAlpha.id,alpha.path,dupUuid,{title:'중복 알파'});
+ const dupBeta=writePiSession(runtime,mainBeta.id,beta.path,dupUuid,{title:'중복 베타'});
+ const resAmb=await postJson(app.url+'/api/pi/resume',{threadId:dupUuid});
+ assert.equal(resAmb.status,409);
+ const resDisamb=await postJson(app.url+'/api/pi/resume',{projectId:beta.id,threadId:dupUuid});
+ assert.equal(resDisamb.status,200);
+ assert.equal(resDisamb.body.projectId,beta.id);
+ assert.equal(resDisamb.body.conversationKey,dupBeta.key);
+ assert.notEqual(dupAlpha.key,dupBeta.key);
+
+ // 6) 잘못된 onMissing 값 거절
+ const resBad=await postJson(app.url+'/api/pi/resume',{projectId:alpha.id,onMissing:'invalid'});
+ assert.equal(resBad.status,400);
+});
+
+test('POST /api/pi/resume launches previous session after /new even when live surface had stale resumeKey or launching status',async t=>{
+ const root=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'ade-resume-after-new-')));
+ const runtime=path.join(root,'runtime');
+ fs.mkdirSync(path.join(root,'projects','alpha'),{recursive:true});
+ const launches=[];
+ const alivePids=new Set([901,902]);
+ const app=await createApp({
+  projects:fixtureProjects(root),runtime,port:0,
+  surfaceOptions:{
+   isAlive:async r=>alivePids.has(r.pid)&&r.startedAt==='alive-ts',
+   launch:async call=>{launches.push(call);},
+  },
+ });
+ t.after(async()=>{await app.close();fs.rmSync(root,{recursive:true,force:true});});
+
+ const [alpha]=app.library.list();
+ const mainAlpha=await app.team.main(alpha.id,'gpt');
+ const prev=writePiSession(runtime,mainAlpha.id,alpha.path,'sess-before-new',{title:'이전 작업'});
+
+ // 1) 작업 이어가기로 연 표면이 연결돼 세션을 점유한 뒤 /new를 실행한다.
+ const firstResume=await postJson(app.url+'/api/pi/resume',{conversationKey:prev.key});
+ assert.equal(firstResume.status,200);
+ assert.equal(firstResume.body.action,'launched');
+ const surfId=firstResume.body.surface.id;
+ const conn=await app.externalBridge.connect({projectId:alpha.id,surfaceId:surfId,resumeKey:prev.key});
+ t.after(()=>app.externalBridge.disconnect(conn.connectionId).catch(()=>{}));
+
+ // 구버전/스테일 상태 파일처럼 resumeKey가 남아 있고 status:'ready', awaitingNewInstruction:true인 경우
+ fs.mkdirSync(path.join(runtime,'pi-surfaces'),{recursive:true});
+ fs.writeFileSync(path.join(runtime,'pi-surfaces',surfId+'.json'),JSON.stringify({
+  id:surfId,pid:901,startedAt:'alive-ts',status:'ready',projectId:alpha.id,workerId:conn.workerId,
+  resumeKey:prev.key,freshConsole:false,awaitingNewInstruction:true,
+ }));
+ // /new에 의해 session_ready({ awaitingInstruction: true })가 서버로 들어와 점유가 해제된다.
+ app.externalBridge.ingest(conn.connectionId,{event:{type:'session_ready',awaitingInstruction:true,sourceEventId:'ev-new-1',sourceEventSeq:1}});
+ assert.equal(app.workers.get(conn.workerId).sessionFile,null);
+
+ // 2) 이제 관제 표면에서 다시 같은 세션 '작업 이어가기'를 누르면 /new 창을 포커스하지 않고 새 콘솔을 열어야 한다.
+ const secondResume=await postJson(app.url+'/api/pi/resume',{conversationKey:prev.key});
+ assert.equal(secondResume.status,200);
+ assert.equal(secondResume.body.action,'launched');
+ assert.equal(secondResume.body.conversationKey,prev.key);
+ assert.notEqual(secondResume.body.surface.id,surfId);
+
+ // 3) 연결된 표면의 파일 상태가 아직 'starting'(launching)으로 보일 때도 connectedSurfaces 가드로 409 오차단이 나지 않아야 한다.
+ const thirdKey=writePiSession(runtime,mainAlpha.id,alpha.path,'sess-before-new-2',{title:'둘째 이전 작업'}).key;
+ const conn2=await app.externalBridge.connect({projectId:alpha.id,surfaceId:'surf-stale-start',resumeKey:thirdKey});
+ t.after(()=>app.externalBridge.disconnect(conn2.connectionId).catch(()=>{}));
+ app.externalBridge.ingest(conn2.connectionId,{event:{type:'session_ready',awaitingInstruction:true,sourceEventId:'ev-new-2',sourceEventSeq:1}});
+ fs.writeFileSync(path.join(runtime,'pi-surfaces','surf-stale-start.json'),JSON.stringify({
+  id:'surf-stale-start',pid:902,startedAt:'alive-ts',status:'starting',projectId:alpha.id,workerId:conn2.workerId,
+  resumeKey:thirdKey,freshConsole:false,createdAt:new Date().toISOString(),
+ }));
+ const relaunched=await postJson(app.url+'/api/pi/resume',{conversationKey:thirdKey});
+ assert.equal(relaunched.status,200);
+ assert.equal(relaunched.body.action,'launched');
+
+ // 4) resumeKey로 시작해 freshConsole:false인 표면이 이후 /fork 등으로 아직 저장 안 된 빈 sessionFile을 가리켜도 idleFresh에 납치되지 않는다.
+ fs.writeFileSync(path.join(runtime,'pi-surfaces',surfId+'.json'),JSON.stringify({
+  id:surfId,pid:901,startedAt:'alive-ts',status:'ready',projectId:alpha.id,workerId:conn.workerId,
+  resumeKey:null,freshConsole:false,awaitingNewInstruction:false,
+ }));
+ const freshReq=await postJson(app.url+'/api/pi/resume',{projectId:alpha.id,onMissing:'fresh'});
+ assert.equal(freshReq.status,200);
+ assert.equal(freshReq.body.action,'launched');
+ assert.notEqual(freshReq.body.surface.id,surfId);
+});
+
+test('createPiHost clears monitor.sessionFile on /new and keeps routing armed across /reload',async t=>{
+ const root=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'ade-host-new-reload-')));
+ const runtime=path.join(root,'runtime');
+ fs.mkdirSync(path.join(root,'projects','alpha'),{recursive:true});
+ const app=await createApp({projects:fixtureProjects(root),runtime,port:0});
+ t.after(async()=>{await app.close();fs.rmSync(root,{recursive:true,force:true});});
+ const [alpha]=app.library.list();
+ const monitor=await connectPiMonitor({runtimeDir:runtime,server:app.url,projectId:alpha.id});
+ t.after(()=>monitor.close().catch(()=>{}));
+ const modelRuntime=await ModelRuntime.create({credentials:new InMemoryCredentialStore(),modelsPath:null,refreshOnCreate:false,allowModelNetwork:false});
+ modelRuntime.getAvailable=async()=>[];
+ const host=await createPiHost({
+  monitor,runtimeDir:runtime,
+  modelRuntimeFactory:async()=>({modelRuntime,getModel:()=>modelRuntime.getModel('openai-codex','gpt-6-astra')}),
+  onNewInstruction:async()=>{},
+ });
+ t.after(async()=>{await host.close().catch(()=>{});await host.runtime.dispose().catch(()=>{});});
+ const ui={
+  notify(){},setStatus(){},setWorkingMessage(){},setEditorText(){},
+  addAutocompleteProvider(){},setEditorComponent(){},
+ };
+ const facade=createPiRuntimeSwitch(host.runtime);
+ facade.setRebindSession(()=>facade.session.bindExtensions({uiContext:ui}));
+ await facade.session.bindExtensions({uiContext:ui});
+ await monitor.flush();
+ assert.ok(monitor.sessionFile);
+ // /new 실행 → monitor.sessionFile과 서버 worker.sessionFile 모두 해제
+ await facade.newSession();
+ await monitor.flush();
+ assert.equal(host.routing.armed,true);
+ assert.equal(monitor.sessionFile,null);
+ assert.equal(app.workers.get(monitor.workerId).sessionFile,null);
+ // /new 직후 /reload 실행 → 무장 상태(routing.armed)가 풀리지 않아야 한다.
+ await facade.session.reload();
+ await monitor.flush();
+ assert.equal(host.routing.armed,true);
+ assert.equal(app.workers.get(monitor.workerId).sessionFile,null);
+});
+
+test('POST /api/pi/resume resolves bare ADE task UUID to its parent Pi conversation',async t=>{
+ const root=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'ade-resume-task-id-')));
+ const runtime=path.join(root,'runtime');
+ fs.mkdirSync(path.join(root,'projects','alpha'),{recursive:true});
+ const launches=[];
+ const app=await createApp({
+  projects:fixtureProjects(root),runtime,port:0,
+  surfaceOptions:{isAlive:async()=>false,launch:async call=>{launches.push(call);}},
+ });
+ t.after(async()=>{await app.close();fs.rmSync(root,{recursive:true,force:true});});
+
+ const [alpha]=app.library.list();
+ const mainAlpha=await app.team.main(alpha.id,'gpt');
+ const parent=writePiSession(runtime,mainAlpha.id,alpha.path,'sess-parent-pi',{title:'부모 Pi 대화'});
+ // 위임 작업 레코드를 DB에 기록한다(todo-sync digest.tasks의 bare task UUID와 동일한 id 형태).
+ const bareTaskId='22222222-3333-4444-8555-666666666666';
+ app.store.db.putRun({
+  id:'task:'+bareTaskId,
+  kind:'task',
+  projectId:alpha.id,
+  workerId:'sub-worker-1',
+  taskId:bareTaskId,
+  parentConversationId:parent.key,
+  purpose:'하위 위임 작업',
+  status:'completed',
+  startedAt:'2026-12-10T01:00:00.000Z',
+  updatedAt:'2026-12-10T01:05:00.000Z',
+ });
+
+ const res=await postJson(app.url+'/api/pi/resume',{projectId:alpha.id,threadId:bareTaskId,onMissing:'fresh'});
+ assert.equal(res.status,200);
+ assert.equal(res.body.action,'launched');
+ assert.equal(res.body.freshSession,false);
+ assert.equal(res.body.conversationKey,parent.key);
+ assert.ok(launches[0].args.includes('-ResumeKey'));
+ assert.ok(launches[0].args.includes(parent.key));
+
+ // 부모 대화에 이미 지시 실행이 있어 resolveOnce가 지시 행을 반환하는 경우에도 bare task UUID의 parentConversationId 대체 경로가 동작해야 한다.
+ const parent2=writePiSession(runtime,mainAlpha.id,alpha.path,'sess-parent-pi-2',{title:'지시 포함 부모 Pi 대화'});
+ app.store.db.putRun({
+  id:'run:'+mainAlpha.id+':inst-1',
+  kind:'instruction',
+  projectId:alpha.id,
+  workerId:mainAlpha.id,
+  runId:'inst-1',
+  conversationId:parent2.key,
+  purpose:'부모 지시',
+  status:'completed',
+  startedAt:'2026-12-10T02:00:00.000Z',
+  updatedAt:'2026-12-10T02:01:00.000Z',
+ });
+ const bareTaskId2='33333333-4444-5555-8666-777777777777';
+ app.store.db.putRun({
+  id:'task:'+bareTaskId2,
+  kind:'task',
+  projectId:alpha.id,
+  workerId:'sub-worker-2',
+  taskId:bareTaskId2,
+  parentConversationId:parent2.key,
+  purpose:'지시 있는 부모 아래 위임 작업',
+  status:'completed',
+  startedAt:'2026-12-10T02:02:00.000Z',
+  updatedAt:'2026-12-10T02:03:00.000Z',
+ });
+ const res2=await postJson(app.url+'/api/pi/resume',{projectId:alpha.id,threadId:bareTaskId2,onMissing:'fresh'});
+ assert.equal(res2.status,200);
+ assert.equal(res2.body.action,'launched');
+ assert.equal(res2.body.freshSession,false);
+ assert.equal(res2.body.conversationKey,parent2.key);
+ assert.ok(launches[1].args.includes(parent2.key));
+});

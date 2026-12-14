@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {EventEmitter} from 'node:events';
 import {PassThrough} from 'node:stream';
-import {runClaude,nativeExecutionEnvironment,chromeAllowedTools} from '../src/claude-runtime.mjs';
+import {runClaude,nativeExecutionEnvironment,chromeAllowedTools,CLAUDE_NATIVE_TOOLS,CLAUDE_READ_ONLY_NATIVE_TOOLS,CLAUDE_READ_ONLY_DISALLOWED_TOOLS} from '../src/claude-runtime.mjs';
 import {longOperationFetch} from '../src/long-operation-http.mjs';
 
 test('native Claude disables MCP idle cutoff and a cancelled bridge request stops only that tool',async t=>{
@@ -52,4 +52,19 @@ test('the Chrome connection is given to the Claude CLI only when the setting tur
  assert.ok(on.args.includes('--strict-mcp-config'));
  // 설정을 적지 않은 설치(테스트용 설정)는 꺼져 있다.
  assert.ok((await launch({})).args.includes('--no-chrome'));
+ // 비인증 읽기 전용 웹 도구(WebSearch, WebFetch)는 Chrome 설정과 무관하게 기본 제공된다.
+ const baseTools=off.args[off.args.indexOf('--tools')+1].split(',');
+ assert.equal(Object.isFrozen(CLAUDE_NATIVE_TOOLS),true);
+ assert.deepEqual(baseTools,CLAUDE_NATIVE_TOOLS);
+ assert.ok(baseTools.includes('WebSearch')&&baseTools.includes('WebFetch'));
+ assert.ok(off.allowed.includes('WebSearch')&&off.allowed.includes('WebFetch'));
+
+ // readOnly: true면 Write·Edit·Chrome을 도구 경계에서 빼고 --disallowedTools를 덧붙인다.
+ const ro=await launch({chrome:true,readOnly:true});
+ const roTools=ro.args[ro.args.indexOf('--tools')+1].split(',');
+ assert.deepEqual(roTools,CLAUDE_READ_ONLY_NATIVE_TOOLS);
+ assert.ok(!roTools.includes('Write')&&!roTools.includes('Edit'));
+ assert.ok(ro.args.includes('--no-chrome')&&!ro.args.includes('--chrome'));
+ assert.ok(!ro.allowed.some(name=>name.includes('chrome')));
+ assert.deepEqual(ro.args[ro.args.indexOf('--disallowedTools')+1].split(','),CLAUDE_READ_ONLY_DISALLOWED_TOOLS);
 });

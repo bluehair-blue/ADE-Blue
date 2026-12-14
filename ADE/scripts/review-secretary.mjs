@@ -1,7 +1,8 @@
 // 디렉터(Claude Code 세션)가 Bash로 부르는 단발 검토자. 넘겨받은 자료만 보고 한 번 답한다.
-// Gemini는 AGY 구독(설정의 routing.agyFirst), Copilot, Vertex 순서로, Claude는 Claude CLI 구독(routing.claudeCliFirst), Copilot, Anthropic API 순서로 보낸다.
+// Gemini는 AGY 구독(설정의 routing.agyFirst), Copilot, Vertex 순서로, Claude는 Claude CLI 구독(routing.claudeCliFirst), AGY 3p(Opus·Sonnet 5.5), Copilot, Anthropic API 순서로 보낸다.
 // 사용: node scripts/review-secretary.mjs --ask "<검토 요청>" [--file <경로>]... [--model gemini/gemini-4-neon] [--thinking high]
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {parseArgs} from 'node:util';
@@ -9,9 +10,10 @@ import {isRetryableAssistantError} from '@earendil-works/pi-ai';
 import {createRuntime} from '../src/model-runtime.mjs';
 import {loadEnvFile} from '../src/env-file.mjs';
 import {routeLabel} from '../src/copilot-route.mjs';
-import {tryAgyFirst,agyExecutable,agyFallbackLabel} from '../src/agy-cli.mjs';
+import {tryAgyFirst,tryAgy3pReview,agyExecutable,agyFallbackLabel,AGY_TIMEOUT_MS} from '../src/agy-cli.mjs';
+import {runAgyAcpTurn} from '../src/agy-acp-client.mjs';
 import {tryClaudeCliFirst} from '../src/claude-cli.mjs';
-import {claudeFallbackLabel} from '../src/claude-quota.mjs';
+import {claudeApiFallbackBlocked,claudeFailureHead,claudeFallbackBlockedError,claudeFallbackLabel} from '../src/claude-quota.mjs';
 import {routing,agyExe,claudeExe,runtimeDir} from '../src/config.mjs';
 import {providerOf,claudeExecutable} from '../src/connections.mjs';
 
@@ -125,19 +127,27 @@ async function readPipedInput(stdin,{notice,noticeMs}={}){
  try{return new TextDecoder('utf-8',{fatal:true}).decode(bytes);}catch{throw inputError('표준 입력이 UTF-8 텍스트가 아닙니다.');}
 }
 
+const runIsolatedAgy3pReview=async input=>{
+ const isolated=fs.mkdtempSync(path.join(os.tmpdir(),'ade-agy3p-review-'));
+ try{return await runAgyAcpTurn({...input,cwd:isolated,readOnly:true,timeoutMs:input.timeoutMs??AGY_TIMEOUT_MS});}
+ finally{fs.rmSync(isolated,{recursive:true,force:true,maxRetries:5,retryDelay:200});}
+};
 const configuredAgyFirst=input=>tryAgyFirst({enabled:routing.agyFirst,exe:agyExecutable({configured:agyExe}),runtimeDir,reserveRatio:routing.quotaReserveRatio,...input});
 const configuredClaudeCliFirst=input=>tryClaudeCliFirst({enabled:routing.claudeCliFirst,exe:routing.claudeCliFirst?claudeExecutable({configured:claudeExe}):null,runtimeDir,reserveRatio:routing.quotaReserveRatio,...input});
+const configuredAgy3pFirst=input=>tryAgy3pReview({enabled:routing.agyFirst,exe:agyExecutable({configured:agyExe}),runtimeDir,reserveRatio:routing.quotaReserveRatio,run:runIsolatedAgy3pReview,...input});
 
-// 구독으로 먼저 보내는 길. 고른 모델에 맞는 하나만 답하고 나머지는 'skipped'를 돌려준다.
-const subscriptionsFor=({agyFirst,claudeCliFirst,provider,options,request})=>[
- {name:'AGY 구독',fallbackLabel:agyFallbackLabel,
+// 구독으로 먼저 보내는 길. Gemini는 AGY, Claude는 Claude CLI 1차 → AGY(3p) 2차 순서로 시도한다.
+const subscriptionsFor=({agyFirst,claudeCliFirst,agy3pFirst,provider,options,request})=>[
+ {kind:'agy',name:'AGY 구독',fallbackLabel:agyFallbackLabel,continueOnFailure:false,
   // AGY에는 시스템 입력 자리가 없어 검토자 지침을 지시 앞에 붙인다.
   ask:()=>agyFirst({provider,model:options.model,thinking:options.thinking,prompt:`${request.systemPrompt}\n\n${request.userMessage}`})},
- {name:'Claude CLI 구독',fallbackLabel:claudeFallbackLabel,
+ {kind:'claude-cli',name:'Claude CLI 구독',fallbackLabel:claudeFallbackLabel,continueOnFailure:true,
   ask:()=>claudeCliFirst({provider,model:options.model,thinking:options.thinking,systemPrompt:request.systemPrompt,prompt:request.userMessage})},
+ {kind:'agy-3p',name:'AGY(3p) 구독',fallbackLabel:agyFallbackLabel,continueOnFailure:false,
+  ask:()=>agy3pFirst({provider,model:options.model,thinking:options.thinking,prompt:`${request.systemPrompt}\n\n${request.userMessage}`})},
 ];
 
-export async function main(argv,{stdin=process.stdin,stdout=process.stdout,stderr=process.stderr,runtimeFactory,sleep,agyFirst=configuredAgyFirst,claudeCliFirst=configuredClaudeCliFirst,now=Date.now,stdinNoticeMs=5000}={}){
+export async function main(argv,{stdin=process.stdin,stdout=process.stdout,stderr=process.stderr,runtimeFactory,sleep,agyFirst=configuredAgyFirst,claudeCliFirst=configuredClaudeCliFirst,agy3pFirst=configuredAgy3pFirst,now=Date.now,stdinNoticeMs=5000}={}){
  const warn=message=>stderr.write(message+'\n');
  let options,request;
  try{
@@ -145,21 +155,40 @@ export async function main(argv,{stdin=process.stdin,stdout=process.stdout,stder
   request=buildReviewRequest({ask:options.ask,files:readReviewFiles(options.files),piped:await readPipedInput(stdin,{notice:()=>warn('검토 비서: 표준 입력이 닫히기를 기다리고 있습니다. 붙일 입력이 없으면 입력을 닫고 다시 실행하세요(bash: < /dev/null, PowerShell: $null | node ...).'),noticeMs:stdinNoticeMs})});
  }catch(error){warn(error.message);return 2;}
  for(const cut of request.truncations)warn(`검토 비서: ${cut.source}을(를) ${cut.totalLines}줄 중 ${cut.keptLines}줄까지만 넣었습니다(${cut.reason}).`);
- // 설정의 routing.agyFirst·routing.claudeCliFirst가 켜져 있으면 Gemini는 AGY, Claude는 Claude CLI 구독으로 먼저 보낸다.
- // 답을 받지 못하면 사유를 알리고 아래의 기존 연결로 보낸다.
+ // 설정의 routing.agyFirst·routing.claudeCliFirst가 켜져 있으면 Gemini는 AGY, Claude는 Claude CLI 1차 → AGY(3p) 2차로 보낸다.
+ // 답을 받지 못하면 사유를 알리고 아래의 기존 연결로 보낸다. 단, Fable xhigh·max는 유료 Anthropic API 자동 폴백을 차단한다.
  const provider=providerOf(options.provider);
- for(const subscription of subscriptionsFor({agyFirst,claudeCliFirst,provider,options,request})){
+ const failures=[];
+ for(const subscription of subscriptionsFor({agyFirst,claudeCliFirst,agy3pFirst,provider,options,request})){
   const started=now();let first;
   try{first=await subscription.ask();}
   catch(error){first={status:'failed',message:error.message};}
   if(first.status==='ok'){
+   for(const prior of failures){
+    const detail=prior.result.message?` (${prior.result.message.replace(/\s+/g,' ').slice(0,200)})`:'';
+    warn(`검토 비서: ${prior.subscription.kind==='claude-cli'?claudeFailureHead(prior.result):prior.subscription.fallbackLabel(prior.result)} · ${subscription.name}으로 전환${detail}`);
+   }
    stdout.write(first.text.endsWith('\n')?first.text:first.text+'\n');
    const weekly=typeof first.weeklyRemaining==='number'?` · 주간 잔여 ${Math.round(first.weeklyRemaining*100)}%`:'';
-   warn(`검토 비서: ${subscription.name}/${first.model} · 추론 ${options.thinking} · ${((now()-started)/1000).toFixed(1)}초${weekly}${first.deniedActions?.length?` · 거절된 도구 ${first.deniedActions.join(', ')}`:''} · usage ${JSON.stringify(first.usage)}`);
+   const thinkingShown=first.thinking&&first.thinking!==options.thinking?`${options.thinking}→${first.thinking}`:options.thinking;
+   warn(`검토 비서: ${subscription.name}/${first.model} · 추론 ${thinkingShown} · ${((now()-started)/1000).toFixed(1)}초${weekly}${first.deniedActions?.length?` · 거절된 도구 ${first.deniedActions.join(', ')}`:''} · usage ${JSON.stringify(first.usage)}`);
    if(first.truncated)warn('검토 비서: 답이 출력 길이 한도에서 잘렸습니다. 받은 데까지만 냈습니다.');
    return 0;
   }
-  if(first.status!=='skipped'){warn(`검토 비서: ${subscription.fallbackLabel(first)}${first.message?` (${first.message.replace(/\s+/g,' ').slice(0,200)})`:''}`);break;}
+  if(first.status!=='skipped'){
+   failures.push({subscription,result:first});
+   if(!subscription.continueOnFailure)break;
+  }
+ }
+ if(failures.length){
+  const firstFailure=failures[0];
+  if(claudeApiFallbackBlocked({provider,model:options.model,thinking:options.thinking})){
+   warn(`검토 비서 실패: ${claudeFallbackBlockedError(firstFailure.result,{model:options.model,thinking:options.thinking})}`);
+   return 1;
+  }
+  for(const {subscription,result} of failures){
+   warn(`검토 비서: ${subscription.fallbackLabel(result)}${result.message?` (${result.message.replace(/\s+/g,' ').slice(0,200)})`:''}`);
+  }
  }
  try{
   const result=await runReview({request,provider:options.provider,model:options.model,thinking:options.thinking,log:warn,...(runtimeFactory?{runtimeFactory}:{}),...(sleep?{sleep}:{})});

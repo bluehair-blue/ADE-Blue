@@ -11,7 +11,7 @@ import {createPiHost} from '../src/pi-host.mjs';
 import {createPiRuntimeSwitch} from '../src/pi-runtime-switch.mjs';
 import {createProjectRouter,createPendingRouteStore} from '../src/pi-project-router.mjs';
 import {installNewSessionRouting} from '../src/pi-new-input.mjs';
-import {buildPrompt} from '../src/prompt.mjs';
+import {buildPrompt,createDateNotice} from '../src/prompt.mjs';
 import {routePiInstruction,claimPiInstruction,intakePrompt,saveIntakeDraft} from '../src/pi-cli.mjs';
 import {fixtureProjects} from './fixtures/workspace.mjs';
 
@@ -66,8 +66,10 @@ for(const surfaceId of [undefined,'routing-surface'])test('real SDK /new routes 
  assert.deepEqual({model:facade.session.model.id,provider:facade.session.model.provider,thinking:facade.session.thinkingLevel},beforeCross);
  assert.equal(app.workers.get(current.monitor.workerId).model,'gemini-4-argon');
  assert.equal(app.workers.get(current.monitor.workerId).thinkingLevel,'high');
- const expectedPrompt=buildPrompt({libraryRoot:current.monitor.libraryRoot,project:target,worker:{...current.monitor.worker,id:current.monitor.workerId,role:'main'},peers:current.monitor.peers,imageGuide:true})+'\n\n<cwd>\n'+target.path.replaceAll('\\','/')+'\n</cwd>';
- assert.equal(facade.session.systemPrompt,expectedPrompt);
+ // Pi 1.9.1부터 ADE 시스템 입력 뒤에 지금 모델을 밝히는 <model> 절이 붙고, 모델을 바꾸면 그 절만 따라 바뀐다.
+ const basePrompt=buildPrompt({libraryRoot:current.monitor.libraryRoot,project:target,worker:{...current.monitor.worker,id:current.monitor.workerId,role:'main'},peers:current.monitor.peers,imageGuide:true});
+ const expectedPrompt=({id,name,provider})=>basePrompt+'\n\n<model>\nYou are powered by the model '+name+' ('+(name===id?'':'id: '+id+', ')+'provider: '+provider+').\n</model>\n\n<cwd>\n'+target.path.replaceAll('\\','/')+'\n</cwd>';
+ assert.equal(facade.session.systemPrompt,expectedPrompt({id:'gemini-4-argon',name:'Gemini 4 Argon',provider:'google-vertex'}));
  assert.match(facade.session.systemPrompt,/The user does not need to request delegation explicitly/);
  assert.ok(!facade.session.systemPrompt.includes(source.path));
  for(const name of ['delegate_tasks','team_status','preview','mcp_tool'])assert.ok(facade.session.agent.state.tools.some(tool=>tool.name===name),name+' remains available');
@@ -80,7 +82,8 @@ for(const surfaceId of [undefined,'routing-surface'])test('real SDK /new routes 
  assert.deepEqual(fs.readFileSync(sourceFile),selectedSourceBytes);assert.deepEqual(fs.readFileSync(targetFile),targetBytes);
  assert.equal(app.workers.get(sourceWorker).externalConnected,false);assert.equal(app.workers.get(sourceWorker).sessionFile,sourceFile);
  if(surfaceId){assert.equal(current.monitor.surfaceId,surfaceId);assert.equal(app.library.get(target.id).mainWorkerId,undefined);}else assert.equal(app.library.get(target.id).mainWorkerId,current.monitor.workerId);
- assert.deepEqual(calls.at(-1),['CROSS_PROJECT_ONCE']);assert.equal(calls.length,3);
+ const todayNotice=createDateNotice().next();
+ assert.deepEqual(calls.at(-1),['CROSS_PROJECT_ONCE',todayNotice]);assert.equal(calls.length,3);
  const read=facade.session.agent.state.tools.find(tool=>tool.name==='read');const result=await read.execute('cwd-check',{path:'identity.txt'});assert.match(messageText(result),/destination/);
  const crossEvents=app.store.history({workerId:current.monitor.workerId,persisted:true});assert.equal(crossEvents.filter(event=>event.type==='user_message'&&event.text==='CROSS_PROJECT_ONCE').length,1);
  assert.equal(app.store.history({workerId:sourceWorker,persisted:true}).filter(event=>event.type==='user_message'&&event.text==='CROSS_PROJECT_ONCE').length,0);
@@ -96,8 +99,8 @@ for(const surfaceId of [undefined,'routing-surface'])test('real SDK /new routes 
  const sameRouting=current.host.routing;await facade.session.prompt('BIND_FAILURE');await sameRouting.pending;await current.monitor.flush();
  assert.equal(current.monitor,sameMonitor);assert.equal(app.workers.get(sameMonitor.workerId).externalConnected,true);assert.notEqual(facade.session.sessionFile,crossFile);
  assert.equal(facade.session.model.id,'gpt-6-astra');assert.equal(facade.session.model.provider,'openai-codex');assert.equal(facade.session.thinkingLevel,'low');
- assert.equal(facade.session.systemPrompt,expectedPrompt);
- assert.deepEqual(fs.readFileSync(crossFile),crossBytes);assert.deepEqual(calls.at(-1),['BIND_FAILURE']);assert.equal(calls.length,4);
+ assert.equal(facade.session.systemPrompt,expectedPrompt({id:'gpt-6-astra',name:'GPT-6 Astra',provider:'openai-codex'}));
+ assert.deepEqual(fs.readFileSync(crossFile),crossBytes);assert.deepEqual(calls.at(-1),['BIND_FAILURE',todayNotice]);assert.equal(calls.length,4);
  assert.equal(facade.session.messages.filter(message=>message.role==='user').length,1);assert.notEqual(current.host,original.host);
  assert.ok(surfaces.some(([status,value])=>status==='ready'&&value.projectId===target.id));
  assert.deepEqual(classifications,['CROSS_BIND_FAILURE','CROSS_PROJECT_ONCE','BIND_FAILURE','BIND_FAILURE']);assert.ok(receipts.some(record=>record.id===crossIntake));
@@ -179,7 +182,8 @@ test('real HTTP and SDK isolate same-project surfaces, commands, histories and s
  assert.notEqual(left.monitor.workerId,right.monitor.workerId);assert.notEqual(left.host.runtime.session.sessionFile,right.host.runtime.session.sessionFile);
  assert.equal(left.host.runtime.session.thinkingLevel,'high');assert.equal(right.host.runtime.session.thinkingLevel,'low');
  await left.host.runtime.session.prompt('LEFT_PRIVATE');await right.host.runtime.session.prompt('RIGHT_PRIVATE');await Promise.all(monitors.map(m=>m.flush()));
- assert.deepEqual(calls,[['LEFT_PRIVATE'],['RIGHT_PRIVATE']]);
+ const todayNotice=createDateNotice().next();
+ assert.deepEqual(calls,[['LEFT_PRIVATE',todayNotice],['RIGHT_PRIVATE',todayNotice]]);
  app.externalBridge.enqueue(app.externalBridge.get(left.monitor.connectionId),{type:'cancel',runId:'only-left'});
  for(let i=0;i<100&&!left.commands.some(c=>c.runId==='only-left');i++)await new Promise(resolve=>setTimeout(resolve,10));
  assert.equal(left.commands.some(c=>c.runId==='only-left'),true);assert.equal(right.commands.some(c=>c.runId==='only-left'),false);

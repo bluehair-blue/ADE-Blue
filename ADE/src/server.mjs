@@ -74,23 +74,36 @@ export async function createApp({projects=projectsConfig,runtime=runtimeDir,port
    if(req.method==='POST'&&route==='/api/pi/resume'){
     const layout=body.layout??'tab';
     if(!['tab','right','down'].includes(layout))return json(400,{error:'Layout must be right, down, or tab.'});
+    const onMissing=body.onMissing??null;
+    if(onMissing!==null&&onMissing!=='fresh')return json(400,{error:'onMissing must be "fresh".'});
+    const freshOnMissing=onMissing==='fresh';
     await externalBridge.checkConnections();
     const allProjects=library.list(),allWorkers=store.state.workers;
-    let target=null;
+    let target=null,fallbackReason=null;
     if(body.conversationKey){
      if(typeof body.conversationKey!=='string'||!/^[a-f0-9]{64}$/.test(body.conversationKey))return json(400,{error:'유효하지 않은 대화 키입니다.'});
      target=sessions.findPiConversation(body.conversationKey,{projects:allProjects,workers:allWorkers});
-     if(!target)return json(404,{error:'이어갈 Pi 대화를 찾을 수 없습니다.'});
+     if(!target){
+      if(freshOnMissing&&body.projectId){library.get(body.projectId);fallbackReason='missing';}
+      else return json(404,{error:'이어갈 Pi 대화를 찾을 수 없습니다.'});
+     }
     }else if(body.threadId){
-     target=sessions.resolvePiConversation(String(body.threadId),{projects:allProjects,workers:allWorkers});
-     if(!target)return json(404,{error:'이 작업에 연결된 Pi 대화를 찾을 수 없습니다.'});
+     target=sessions.resolvePiConversation(String(body.threadId),{projects:allProjects,workers:allWorkers,projectId:body.projectId});
+     if(!target){
+      if(freshOnMissing&&body.projectId){library.get(body.projectId);fallbackReason='missing';}
+      else return json(404,{error:'이 작업에 연결된 Pi 대화를 찾을 수 없습니다.'});
+     }
     }else if(body.projectId){
      library.get(body.projectId);
-     target=sessions.latestPiConversation(body.projectId,{projects:allProjects,workers:allWorkers});
+     if(freshOnMissing)fallbackReason='requested_fresh';
+     else target=sessions.latestPiConversation(body.projectId,{projects:allProjects,workers:allWorkers});
     }else return json(400,{error:'프로젝트 또는 세션을 선택하세요.'});
+    if(body.projectId&&target?.projectId&&body.projectId!==target.projectId){
+     if(freshOnMissing){library.get(body.projectId);target=null;fallbackReason='project_mismatch';}
+     else return json(400,{error:'선택한 프로젝트와 대화의 프로젝트가 다릅니다.'});
+    }
     const projectId=target?.projectId||body.projectId;
     if(!projectId)return json(400,{error:'대화의 프로젝트를 확인할 수 없습니다.'});
-    if(body.projectId&&target?.projectId&&body.projectId!==target.projectId)return json(400,{error:'선택한 프로젝트와 대화의 프로젝트가 다릅니다.'});
     const project=library.get(projectId);
     if(target){
      const guardedProject=attachResumeWorkers([project],allWorkers)[0];
@@ -102,7 +115,7 @@ export async function createApp({projects=projectsConfig,runtime=runtimeDir,port
       const activeSurfaceId=activeConn?(activeConn.surfaceId||'main'):(occupant.activeSurfaceId||occupant.surfaceId||'main');
       try{
        const focused=await surfaces.focus(activeSurfaceId);
-       return json(200,{action:'focused',surface:focused,projectId,conversationKey:target.key,message:'이미 열려 있는 Pi 콘솔 창을 앞으로 가져왔습니다.'});
+       return json(200,{action:'focused',surface:focused,projectId,conversationKey:target.key,freshSession:false,message:'이미 열려 있는 Pi 콘솔 창을 앞으로 가져왔습니다.'});
       }catch{
        return json(409,{error:'다른 Pi 창에서 사용 중인 대화입니다. 해당 창에서 이어서 진행하세요.'});
       }
@@ -113,18 +126,60 @@ export async function createApp({projects=projectsConfig,runtime=runtimeDir,port
     pendingResumes.add(lockKey);
     try{
      const now=Date.now(),list=await surfaces.list();
+     const connectedSurfaces=new Set([...externalBridge.connections.values()].map(c=>c.surfaceId||'main'));
+     // 연결 전 시작 중인 표면만 resumeKey/launching 중복 방지 대상으로 본다.
+     // 일단 연결이 성립된 뒤에는 externalBridge.findSessionConnection이 실제 점유 세션의 단일 진실 공급원이다.
+     const isUnattachedLaunch=s=>s.status==='launching'&&!s.awaitingNewInstruction&&!connectedSurfaces.has(s.id);
+     // 이미 이 세션을 열어 연결 준비 중인 살아있는 표면이 있으면 중복 실행 대신 앞으로 가져온다.
+     if(target){
+      const existingLive=list.find(s=>s.alive&&isUnattachedLaunch(s)&&s.resumeKey===target.key);
+      if(existingLive){
+       try{
+        const focused=await surfaces.focus(existingLive.id);
+        return json(200,{action:'focused',surface:focused,projectId,conversationKey:target.key,freshSession:false,message:'이미 열려 있는 Pi 콘솔 창을 앞으로 가져왔습니다.'});
+       }catch{
+        return json(409,{error:'이 작업을 여는 Pi 콘솔이 시작 중입니다. 잠시 후 다시 시도하세요.'});
+       }
+      }
+     }
      const launching=list.find(s=>{
-      if(s.status!=='launching')return false;
+      if(!isUnattachedLaunch(s))return false;
       const fresh=s.alive||(Number.isFinite(Date.parse(s.createdAt))&&now-Date.parse(s.createdAt)<15000);
       if(!fresh)return false;
       return target?s.resumeKey===target.key:(s.projectId===projectId&&!s.resumeKey);
      });
      if(launching)return json(409,{error:'이 작업을 여는 Pi 콘솔이 이미 시작 중입니다.'});
+     // 새 세션 요청 시 같은 프로젝트에 아직 대화가 시작되지 않은 살아있는 새 콘솔이 있으면 중복 생성 대신 앞으로 가져온다.
+     if(!target){
+      const idleFresh=list.find(s=>{
+       if(!s.alive||s.resumeKey||s.freshConsole===false||s.awaitingNewInstruction||s.projectId!==projectId||s.status!=='ready'||!s.workerId)return false;
+       const worker=allWorkers.find(w=>w.id===s.workerId);
+       if(!worker||worker.projectId!==projectId)return false;
+       if(worker.runId||['running','starting','waiting_tool','cancelling'].includes(worker.status))return false;
+       const conn=[...externalBridge.connections.values()].find(c=>c.worker.id===worker.id);
+       if(!conn)return false;
+       const file=worker.sessionFile;
+       return !file||!fs.existsSync(file);
+      });
+      if(idleFresh){
+       try{
+        const focused=await surfaces.focus(idleFresh.id);
+        return json(200,{action:'focused',surface:focused,projectId,conversationKey:null,freshSession:true,message:'이미 열려 있는 새 Pi 콘솔 창을 앞으로 가져왔습니다.'});
+       }catch{}
+      }
+     }
      const id='resume-'+crypto.randomUUID().slice(0,12);
      const label=sanitizeSurfaceLabel(project.name+(target?.title?' · '+target.title:''));
      const surface=await surfaces.create({id,layout,projectId,...(target?{resumeKey:target.key}:{}),label});
      if(surface.status==='error')return json(502,{error:surface.error||'새 Pi 콘솔을 여는 데 실패했습니다.'});
-     return json(200,{action:'launched',surface,projectId,conversationKey:target?.key??null,freshSession:!target,message:target?'새 Pi 콘솔에서 이전 작업을 이어갑니다.':'이전 Pi 대화가 없어 새 세션으로 Pi 콘솔을 열었습니다.'});
+     const launchMessage=target
+      ?'새 Pi 콘솔에서 이전 작업을 이어갑니다.'
+      :fallbackReason==='missing'||fallbackReason==='project_mismatch'
+       ?'연결된 Pi 세션이 없어 해당 프로젝트의 새 Pi 콘솔을 열었습니다.'
+       :fallbackReason==='requested_fresh'
+        ?'해당 프로젝트의 새 Pi 콘솔을 열었습니다.'
+        :'이전 Pi 대화가 없어 새 세션으로 Pi 콘솔을 열었습니다.';
+     return json(200,{action:'launched',surface,projectId,conversationKey:target?.key??null,freshSession:!target,message:launchMessage});
     }finally{pendingResumes.delete(lockKey);}
    }
    if(req.method==='POST'&&route==='/api/pi/surfaces'){if(body.projectId)library.get(body.projectId);return json(200,await surfaces.create(body));}
@@ -135,7 +190,7 @@ export async function createApp({projects=projectsConfig,runtime=runtimeDir,port
    if(intakeRoute){const [,id,action]=intakeRoute;if(req.method==='GET'&&!action)return json(200,intake.get(id));if(req.method==='POST'&&action==='claim')return json(200,intake.claim(id,body));if(req.method==='POST'&&action==='delivered')return json(200,intake.delivered(id,body));}
    if(req.method==='GET'&&route==='/api/tasks')return json(200,store.db.taskPage({projectId:url.searchParams.get('projectId')||undefined,before:url.searchParams.get('before')||undefined,limit:Number(url.searchParams.get('limit')||50),ui:true}));
    if(req.method==='GET'&&route.startsWith('/api/tasks/'))return json(200,team.get(decodeURIComponent(route.slice('/api/tasks/'.length))));
-   if(req.method==='GET'&&route==='/api/health')return json(200,{service:'project-ade',version:'0.6.0',piVersion:PI_VERSION,vertexLocation:readVertexLocation({runtimeDir:runtime}),autoRetry:AUTO_RETRY_SETTINGS,geminiRetry:{maxRetries:3,baseDelayMs:[30000,35000],maxAgentDelayMs:[120000,140000]},requestPacing:1,debugLogging:1,externalBridge:1,standaloneRuntime:1,team:true,idleStop:true,instructionFirst:true,readOnly:1});
+   if(req.method==='GET'&&route==='/api/health')return json(200,{service:'project-ade',version:'0.6.0',piVersion:PI_VERSION,vertexLocation:readVertexLocation({runtimeDir:runtime}),autoRetry:AUTO_RETRY_SETTINGS,geminiRetry:{maxRetries:3,baseDelayMs:[30000,35000],maxAgentDelayMs:[120000,140000]},requestPacing:1,debugLogging:1,externalBridge:1,standaloneRuntime:1,team:true,idleStop:true,instructionFirst:true,readOnly:1,piResumeFresh:1});
    if(req.method==='GET'&&route==='/api/debug/status'){await debug.flush();return json(200,{enabled:true,logger:debug.status(),...await debugInventory(runtime)});}
    if(req.method==='GET'&&route==='/api/debug/records'){await debug.flush();return json(200,await debugRecords(runtime,url.searchParams));}
    if(req.method==='GET'&&route==='/api/debug/file'){const file=debugFile(runtime,url.searchParams.get('path'));res.writeHead(200,{'content-type':'text/plain; charset=utf-8','content-disposition':'attachment; filename="'+path.basename(file)+'"','cache-control':'no-store','x-content-type-options':'nosniff'});fs.createReadStream(file).on('error',error=>{debug.write('debug.download_failed',{error},{level:'error'});res.destroy();}).pipe(res);return;}

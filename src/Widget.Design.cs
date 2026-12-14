@@ -5,18 +5,73 @@ namespace AdeNext;
 
 sealed partial class Widget
 {
+    sealed record SelectedTaskKey(string Section,string? Id,string Project,string Action,string? ThreadId,string? ProjectPath);
+    const string DefaultStartButtonTooltip="Pi CLI에 지시하면 프로젝트를 자동으로 연결합니다. Ctrl+Shift+M은 최근 작업 화면을 엽니다.";
     readonly Button monitorButton=new();
     readonly List<(Rectangle Rect,string Provider)> usageLinks=[];
+    readonly List<(Rectangle Rect,string Section,string Label,int HiddenCount)> toggleButtons=[];
     readonly Dictionary<string,List<string>> usageLabels=[];
     readonly Dictionary<string,List<Rectangle>> usageGaugeBounds=[];
     readonly List<string> drawnSections=[];
     readonly List<string> usageWarned=[];
     Rectangle taskViewport,scrollTrack,scrollThumb;
     Point? hoverPoint;
-    bool scrollDragging,suppressClick;
+    ActionItem? selectedAction;
+    SelectedTaskKey? selectedTaskKey;
+    bool scrollDragging,suppressClick,expandUserActions,expandAgentActions,pendingHoverSync,monitorButtonHovered;
+    const int ToggleButtonHeight=30,ToggleButtonGap=8;
     // taskScroll, taskContentHeight, viewHeight는 논리 픽셀이다. 사각형 필드(taskViewport 등)는 마우스와 맞추려고 실제 픽셀로 둔다.
-    int taskScroll,taskContentHeight,viewHeight,dragY,dragOffset,designRevision,paintedDesignRevision;
+    int taskScroll,taskContentHeight,viewHeight,dragY,dragOffset,designRevision,paintedDesignRevision,renderedCardCount;
     string paintedReviewText="",paintedTitle="";
+
+    internal static bool IsActionable(ActionItem? item)
+        => item is not null&&(item.ProjectPath is not null||!string.IsNullOrWhiteSpace(item.ThreadId));
+
+    void UpdateStartButtonAppearance()
+    {
+        if(selectedAction is { } item){
+            monitorButton.ForeColor=blue;
+            monitorButton.FlatAppearance.BorderSize=1;
+            monitorButton.FlatAppearance.BorderColor=blue;
+            tip.SetToolTip(monitorButton,$"선택한 작업 이어가기 ({item.Project})\n{item.Action}");
+        }else{
+            monitorButton.ForeColor=monitorButtonHovered?blue:secondary;
+            monitorButton.FlatAppearance.BorderSize=0;
+            tip.SetToolTip(monitorButton,DefaultStartButtonTooltip);
+        }
+    }
+    void SelectTask(string section,ActionItem item)
+    {
+        var key=new SelectedTaskKey(section,item.Id,item.Project,item.Action,item.ThreadId,item.ProjectPath);
+        if(ReferenceEquals(selectedAction,item)&&selectedTaskKey==key)return;
+        selectedAction=item;selectedTaskKey=key;
+        UpdateStartButtonAppearance();designRevision++;Invalidate();
+    }
+    void ClearSelectedTask()
+    {
+        if(selectedAction is null&&selectedTaskKey is null)return;
+        selectedAction=null;selectedTaskKey=null;
+        UpdateStartButtonAppearance();designRevision++;Invalidate();
+    }
+    void SyncSelectedTask()
+    {
+        if(selectedTaskKey is null){selectedAction=null;UpdateStartButtonAppearance();return;}
+        var items=selectedTaskKey.Section=="내가 할 일"?snapshot?.UserActions:selectedTaskKey.Section=="에이전트가 이어갈 일"?snapshot?.CodexActions:null;
+        if(items is null||items.Length==0){ClearSelectedTask();return;}
+        var expanded=selectedTaskKey.Section=="내가 할 일"?expandUserActions:expandAgentActions;
+        var visible=items.Take(VisibleActionCount(items,expanded)).ToArray();
+        ActionItem? matched=null;
+        if(selectedAction is not null&&visible.Any(item=>ReferenceEquals(item,selectedAction)))matched=selectedAction;
+        if(matched is null){
+            var sameContent=visible.Where(item=>item.Project==selectedTaskKey.Project&&item.Action==selectedTaskKey.Action&&item.ThreadId==selectedTaskKey.ThreadId&&item.ProjectPath==selectedTaskKey.ProjectPath).ToArray();
+            if(sameContent.Length==1)matched=sameContent[0];
+            else if(sameContent.Length>1)matched=sameContent.FirstOrDefault(item=>item.Id==selectedTaskKey.Id)??sameContent[0];
+        }
+        if(matched is null||!IsActionable(matched)){ClearSelectedTask();return;}
+        selectedAction=matched;
+        selectedTaskKey=new SelectedTaskKey(selectedTaskKey.Section,matched.Id,matched.Project,matched.Action,matched.ThreadId,matched.ProjectPath);
+        UpdateStartButtonAppearance();
+    }
 
     void InitializeDesign()
     {
@@ -25,9 +80,10 @@ sealed partial class Widget
         monitorButton.BackColor=placeholder;monitorButton.ForeColor=secondary;monitorButton.Font=small;
         monitorButton.Cursor=Cursors.Hand;monitorButton.TabIndex=0;monitorButton.AccessibleName="Pi와 관제로 작업 시작";
         monitorButton.Text="작업 시작";
-        monitorButton.MouseEnter+=(_,_)=>monitorButton.ForeColor=blue;monitorButton.MouseLeave+=(_,_)=>monitorButton.ForeColor=secondary;
-        monitorButton.Click+=(_,_)=>OpenMonitor("pi");
-        tip.SetToolTip(monitorButton,"Pi CLI에 지시하면 프로젝트를 자동으로 연결합니다. Ctrl+Shift+M은 최근 작업 화면을 엽니다.");
+        monitorButton.MouseEnter+=(_,_)=>{monitorButtonHovered=true;UpdateStartButtonAppearance();};
+        monitorButton.MouseLeave+=(_,_)=>{monitorButtonHovered=false;UpdateStartButtonAppearance();};
+        monitorButton.Click+=(_,_)=>TriggerStartWork(useSelection:true);
+        UpdateStartButtonAppearance();
         Controls.Add(monitorButton);
         MouseMove+=(_,e)=>MovePointer(e.Location);
         MouseLeave+=(_,_)=>{if(!scrollDragging){hoverPoint=null;Cursor=Cursors.Default;Invalidate();}};
@@ -40,23 +96,67 @@ sealed partial class Widget
         };
         MouseUp+=(_,_)=>{scrollDragging=false;Capture=false;};
         MouseClick+=(_,e)=>{
-            if(e.Button!=MouseButtons.Left)return;
+            if(e.Button!=MouseButtons.Left||e.Clicks>=2)return;
             if(suppressClick){suppressClick=false;return;}
-            var link=usageLinks.FirstOrDefault(t=>t.Rect.Contains(e.Location));
-            if(link.Provider is not null&&usageRows.FirstOrDefault(row=>row.Id==link.Provider)?.Link is { } address){
-                Process.Start(new ProcessStartInfo(address){UseShellExecute=true});return;
-            }
-            // projectPath를 적지 않은 할 일은 눌러도 아무것도 열지 않는다.
-            var target=clickable.FirstOrDefault(t=>t.Rect.Contains(e.Location));
-            if(target.Item?.ProjectPath is { } folder){
-                if(Directory.Exists(folder))Process.Start(new ProcessStartInfo(folder){UseShellExecute=true});
-                else tip.Show("프로젝트 폴더를 찾을 수 없습니다.\n"+folder,this,e.Location,6000);
-            }
+            HandleLeftClick(e.Location);
+        };
+        MouseDoubleClick+=(_,e)=>{
+            if(e.Button!=MouseButtons.Left||scrollTrack.Contains(e.Location))return;
+            HandleDoubleClick(e.Location);
         };
         KeyDown+=(_,e)=>{
+            if(e.KeyCode==Keys.Escape&&selectedAction is not null){ClearSelectedTask();e.Handled=true;e.SuppressKeyPress=true;return;}
+            if(e.KeyCode==Keys.Enter&&selectedAction is { } item){e.Handled=true;e.SuppressKeyPress=true;OpenTaskPiSession(item);return;}
             var next=e.KeyCode switch {Keys.PageDown=>taskScroll+viewHeight,Keys.PageUp=>taskScroll-viewHeight,Keys.Home=>0,Keys.End=>taskContentHeight,_=>taskScroll};
             if(next!=taskScroll){ScrollTasks(next);e.Handled=true;}
         };
+    }
+    void HandleLeftClick(Point location)
+    {
+        var link=usageLinks.FirstOrDefault(t=>t.Rect.Contains(location));
+        if(link.Provider is not null&&usageRows.FirstOrDefault(row=>row.Id==link.Provider)?.Link is { } address){
+            Process.Start(new ProcessStartInfo(address){UseShellExecute=true});return;
+        }
+        var toggle=toggleButtons.FirstOrDefault(t=>t.Rect.Contains(location));
+        if(toggle.Section is not null){
+            ToggleSection(toggle.Section);return;
+        }
+        // 실행 가능한 카드(projectPath 또는 threadId 있음)는 클릭으로 선택 토글한다. 빈 영역 클릭은 선택 해제.
+        var target=clickable.FirstOrDefault(t=>t.Rect.Contains(location));
+        if(IsActionable(target.Item)){
+            if(ReferenceEquals(selectedAction,target.Item))ClearSelectedTask();
+            else SelectTask(target.Section,target.Item);
+            return;
+        }
+        ClearSelectedTask();
+    }
+    void HandleDoubleClick(Point location)
+    {
+        if(usageLinks.Any(t=>t.Rect.Contains(location))||toggleButtons.Any(t=>t.Rect.Contains(location)))return;
+        var target=clickable.FirstOrDefault(t=>t.Rect.Contains(location));
+        if(!IsActionable(target.Item))return;
+        SelectTask(target.Section,target.Item);
+        OpenTaskPiSession(target.Item);
+    }
+    void ToggleSection(string section)
+    {
+        bool collapsed;
+        if(section=="내가 할 일"){expandUserActions=!expandUserActions;collapsed=!expandUserActions;}
+        else if(section=="에이전트가 이어갈 일"){expandAgentActions=!expandAgentActions;collapsed=!expandAgentActions;}
+        else return;
+        if(collapsed){
+            if(section=="내가 할 일")taskScroll=0;
+            else if(snapshot is not null){
+                // 접은 구역의 머리가 뷰포트 위로 벗어나 있지 않도록 스크롤을 상단 기준으로 당긴다.
+                using var bitmap=new Bitmap(1,1);using var g=Graphics.FromImage(bitmap);
+                var agentTop=SectionHeight(g,snapshot.UserActions,expandUserActions)+24;
+                if(taskScroll>agentTop)taskScroll=agentTop;
+            }
+            SyncSelectedTask();
+        }
+        designRevision++;
+        pendingHoverSync=hoverPoint.HasValue;
+        Invalidate();
     }
     void MovePointer(Point point)
     {
@@ -66,17 +166,20 @@ sealed partial class Widget
         }
         if(hoverPoint!=point){hoverPoint=point;Invalidate();}
         var link=usageLinks.FirstOrDefault(t=>t.Rect.Contains(point));
+        var toggle=toggleButtons.FirstOrDefault(t=>t.Rect.Contains(point));
         var target=clickable.FirstOrDefault(t=>t.Rect.Contains(point));
-        Cursor=link.Provider is not null||target.Item?.ProjectPath is not null?Cursors.Hand:Cursors.Default;
+        Cursor=link.Provider is not null||toggle.Section is not null||IsActionable(target.Item)?Cursors.Hand:Cursors.Default;
         var provider=usageTargets.FirstOrDefault(t=>t.Rect.Contains(point)).Provider;
         if(provider is not null){tip.SetToolTip(this,UsageTooltip(provider));if(link.Provider is null)Cursor=Cursors.Help;return;}
         if(settingsError is not null&&!TodoShown&&reviewTimeBounds.Contains(point)){tip.SetToolTip(this,settingsError+"\n고친 뒤 위젯을 다시 켭니다.");Cursor=Cursors.Help;return;}
+        if(toggle.Section is not null){tip.SetToolTip(this,toggle.HiddenCount>0?$"나머지 할 일 {toggle.HiddenCount}개 펼치기":$"상위 {Program.DefaultVisibleActions}개만 보기");return;}
         tip.SetToolTip(this,target.Item is null?"오른쪽 클릭: 메뉴":CardTooltip(target.Item));
     }
     static string CardTooltip(ActionItem item)
     {
         var lines=new List<string?>{item.Project,item.Action,item.Reason,item.Evidence};
-        if(item.ProjectPath is not null)lines.Add("클릭: 프로젝트 폴더 · 오른쪽 클릭: ADE에서 보기");
+        if(IsActionable(item))lines.Add("클릭: 선택 후 '작업 시작' · 더블클릭/오른쪽 클릭 '프로젝트로 이동': Pi 세션 열기 · 완료 처리");
+        else lines.Add("오른쪽 클릭: 완료 처리(목록에서 숨기기)");
         return string.Join("\n",lines.Where(line=>line is not null));
     }
     void ScrollTasks(int offset)
@@ -116,8 +219,19 @@ sealed partial class Widget
         if(current.Length>0)lines.Add(current);
         return lines.ToArray();
     }
-    int SectionHeight(Graphics g,ActionItem[] items)
-        => LH(g,normal)+12+(items.Length==0?LH(g,captionFont):items.Sum(i=>CardHeight(g,i))+Math.Max(0,items.Length-1)*8);
+    static int VisibleActionCount(ActionItem[] items,bool expanded) => expanded?items.Length:Math.Min(items.Length,Program.DefaultVisibleActions);
+    static bool HasSectionToggle(ActionItem[] items) => items.Length>Program.DefaultVisibleActions;
+    int SectionHeight(Graphics g,ActionItem[] items,bool expanded)
+    {
+        var head=LH(g,normal)+12;
+        if(items.Length==0)return head+LH(g,captionFont);
+        var visible=VisibleActionCount(items,expanded);
+        var cards=0;
+        for(var i=0;i<visible;i++)cards+=CardHeight(g,items[i]);
+        cards+=Math.Max(0,visible-1)*8;
+        if(HasSectionToggle(items))cards+=ToggleButtonGap+ToggleButtonHeight;
+        return head+cards;
+    }
     int UsageHeight(Graphics g)
     {
         if(usageRows.Count==0)return 0;
@@ -149,7 +263,7 @@ sealed partial class Widget
         base.OnPaint(e);var g=e.Graphics;g.SmoothingMode=SmoothingMode.AntiAlias;
         using var gradient=new LinearGradientBrush(ClientRectangle,backgroundTop,backgroundBottom,LinearGradientMode.Vertical);
         g.FillRectangle(gradient,ClientRectangle);
-        clickable.Clear();usageTargets.Clear();usageLinks.Clear();usageLabels.Clear();usageGaugeBounds.Clear();drawnSections.Clear();usageWarned.Clear();textOverflow.Clear();
+        clickable.Clear();toggleButtons.Clear();usageTargets.Clear();usageLinks.Clear();usageLabels.Clear();usageGaugeBounds.Clear();drawnSections.Clear();usageWarned.Clear();textOverflow.Clear();renderedCardCount=0;
         var s=LH(g,small);var hHeight=LH(g,heading);
         // 할 일 출처가 없으면 제목 자리에 이름을 쓰고 갱신 줄과 할 일 구역을 그리지 않는다. 사용량 줄이 없으면 사용량 영역도 없다.
         var todo=TodoShown;
@@ -178,11 +292,11 @@ sealed partial class Widget
             var view=new Rectangle(28,taskTop,LW-56,Math.Max(1,usageArea.Top-28-taskTop));
             viewHeight=view.Height;taskViewport=P(view);
             var user=snapshot?.UserActions??[];var codex=snapshot?.CodexActions??[];
-            taskContentHeight=SectionHeight(g,user)+(codex.Length>0?24+SectionHeight(g,codex):0);
+            taskContentHeight=SectionHeight(g,user,expandUserActions)+(codex.Length>0?24+SectionHeight(g,codex,expandAgentActions):0);
             taskScroll=Math.Clamp(taskScroll,0,Math.Max(0,taskContentHeight-viewHeight));
             var drawing=g.Save();g.SetClip(taskViewport);
-            var y=DrawTasks(g,"내가 할 일",user,view.Top-taskScroll);
-            if(codex.Length>0)DrawTasks(g,"에이전트가 이어갈 일",codex,y+24);
+            var y=DrawTasks(g,"내가 할 일",user,view.Top-taskScroll,expandUserActions);
+            if(codex.Length>0)DrawTasks(g,"에이전트가 이어갈 일",codex,y+24,expandAgentActions);
             if(taskContentHeight>viewHeight){
                 var track=new Rectangle(view.Right-5,view.Top,5,view.Height);scrollTrack=P(track);
                 var h=Math.Max(28,view.Height*view.Height/taskContentHeight);
@@ -200,9 +314,14 @@ sealed partial class Widget
         var changed=paintedHash!=loadedHash||paintedUsageHash!=usageHash||paintedDesignRevision!=designRevision;
         paintedHash=loadedHash;paintedUsageHash=usageHash;
         paintedDesignRevision=designRevision;
+        if(pendingHoverSync){
+            pendingHoverSync=false;
+            if(!preview&&IsHandleCreated&&hoverPoint is { } pt)
+                try{BeginInvoke((Action)(()=>{if(!IsDisposed&&hoverPoint is { } cur)MovePointer(cur);}));}catch(InvalidOperationException){}
+        }
         if(!preview&&changed)WriteRuntime();
     }
-    int DrawTasks(Graphics g,string title,ActionItem[] items,int y)
+    int DrawTasks(Graphics g,string title,ActionItem[] items,int y,bool expanded)
     {
         drawnSections.Add(title);
         var n=LH(g,normal);var s=LH(g,small);
@@ -212,11 +331,16 @@ sealed partial class Widget
         y+=n+12;var width=CardWidth;
         if(items.Length==0){Line(g,snapshot is null?"읽은 할 일 없음":"지금 확인할 일 없음",captionFont,muted,new(28,y,width,LH(g,captionFont)));return y+LH(g,captionFont);}
         var th=LH(g,titleFont);
-        for(var i=0;i<items.Length;i++){
+        var visibleCount=VisibleActionCount(items,expanded);
+        for(var i=0;i<visibleCount;i++){
+            renderedCardCount++;
             var item=items[i];var h=CardHeight(g,item);var r=new Rectangle(28,y,width,h);var drawn=P(r);
+            var selected=ReferenceEquals(selectedAction,item);
             var hovered=hoverPoint.HasValue&&taskViewport.Contains(hoverPoint.Value)&&drawn.Contains(hoverPoint.Value);
-            FillRounded(g,hovered?cardHover:card,drawn,S(2));
-            using var stripe=new SolidBrush(hovered?blue:progress);g.FillRectangle(stripe,P(r.Left,y+14,2,h-28));
+            FillRounded(g,selected||hovered?cardHover:card,drawn,S(2));
+            if(selected)DrawRounded(g,blue,Math.Max(1f,scale),Rectangle.Inflate(drawn,-1,-1),S(2));
+            using var stripe=new SolidBrush(selected||hovered?blue:progress);
+            g.FillRectangle(stripe,selected?P(r.Left,y+8,3,h-16):P(r.Left,y+14,2,h-28));
             Line(g,$"{i+1:00}",small,secondary,new(44,y+12,22,s));
             var status=item.Status switch {"blocked"=>"막힘","decision"=>"확인 필요","uncertain"=>"검토 필요",_=>"다음 작업"};
             var statusW=TW(g,status,small)+4;
@@ -232,10 +356,24 @@ sealed partial class Widget
             var reasonCount=Math.Min(2,reasonLines.Length);
             for(var line=0;line<reasonCount;line++)
                 Line(g,reasonLines[line]+(line==1&&reasonLines.Length>2?"…":""),small,muted,new(44,reasonTop+line*(s+2),innerWidth,s));
-            var visible=Rectangle.Intersect(drawn,taskViewport);if(visible.Height>0)clickable.Add((visible,item));
+            var visible=Rectangle.Intersect(drawn,taskViewport);if(visible.Height>0)clickable.Add((visible,title,item));
             y+=h+8;
         }
-        return y-8;
+        y-=8;
+        if(HasSectionToggle(items)){
+            y+=ToggleButtonGap;
+            var hidden=expanded?0:items.Length-visibleCount;
+            var label=expanded?"접기":$"더보기 (+{hidden})";
+            var btnRect=new Rectangle(28,y,width,ToggleButtonHeight);
+            var drawnBtn=P(btnRect);
+            var btnHovered=hoverPoint.HasValue&&taskViewport.Contains(hoverPoint.Value)&&drawnBtn.Contains(hoverPoint.Value);
+            FillRounded(g,btnHovered?cardHover:placeholder,drawnBtn,S(2));
+            CenteredLine(g,label,small,btnHovered?blue:secondary,btnRect);
+            var visibleBtn=Rectangle.Intersect(drawnBtn,taskViewport);
+            if(visibleBtn.Height>0)toggleButtons.Add((visibleBtn,title,label,hidden));
+            y+=ToggleButtonHeight;
+        }
+        return y;
     }
     void DrawAccounts(Graphics g,Rectangle area)
     {
@@ -294,8 +432,23 @@ sealed partial class Widget
         TextRenderer.DrawText(g,text,font,rect,color,flags);
     }
 
+    void CenteredLine(Graphics g,string text,Font font,Color color,Rectangle logical)
+    {
+        var rect=P(logical);
+        var flags=TextFormatFlags.SingleLine|TextFormatFlags.EndEllipsis|TextFormatFlags.NoPadding|TextFormatFlags.PreserveGraphicsClipping|TextFormatFlags.VerticalCenter|TextFormatFlags.HorizontalCenter;
+        if(preview){
+            var drawn=TextRenderer.MeasureText(g,text,font,new Size(int.MaxValue,int.MaxValue),TextFormatFlags.SingleLine|TextFormatFlags.NoPadding);
+            if(drawn.Height>rect.Height+1)textOverflow.Add($"높이 {drawn.Height}>{rect.Height}: {text}");
+            else if(drawn.Width>rect.Width&&TW(g,text,font)<=logical.Width)textOverflow.Add($"폭 {drawn.Width}>{rect.Width}: {text}");
+        }
+        TextRenderer.DrawText(g,text,font,rect,color,flags);
+    }
+
     internal void TestScroll(int offset){if(!preview)throw new InvalidOperationException();ScrollTasks(offset);}
     internal void TestHover(Point point){if(!preview)throw new InvalidOperationException();MovePointer(point);}
     internal bool TestPointerIsHand(){if(!preview)throw new InvalidOperationException();return Cursor==Cursors.Hand;}
     internal void TestWheel(Point point,int delta){if(!preview)throw new InvalidOperationException();OnMouseWheel(new MouseEventArgs(MouseButtons.None,0,point.X,point.Y,delta));}
+    internal void TestClick(Point point){if(!preview)throw new InvalidOperationException();OnMouseClick(new MouseEventArgs(MouseButtons.Left,1,point.X,point.Y,0));}
+    internal void TestKeyDown(Keys key){if(!preview)throw new InvalidOperationException();OnKeyDown(new KeyEventArgs(key));}
+    internal ActionItem? TestSelectedAction(){if(!preview)throw new InvalidOperationException();return selectedAction;}
 }

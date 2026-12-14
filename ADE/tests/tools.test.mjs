@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createTools } from '../src/tools.mjs';
+import { createTools, terminalEnvironment } from '../src/tools.mjs';
 import { ADE_TOOLS } from '../src/platform/ade-tools.mjs';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ade-tools-test-'));
@@ -130,5 +130,55 @@ test('terminal keeps working when the command guard itself fails',async()=>{
  try{
   const result=await tools.find(tool=>tool.name==='terminal').execute('guard-failed',{command:'echo guard-failed-open'});
   assert.match(result.content[0].text,/guard-failed-open/);assert.equal(result.details.isError,false);assert.equal(result.details.blocked,undefined);
+ }finally{await tools.dispose();}
+});
+
+test('terminalEnvironment strips provider keys, ADE bridge tokens, and .env keys while preserving unrelated build vars and allowlisted keys',async()=>{
+ const envDir=fs.mkdtempSync(path.join(os.tmpdir(),'ade-tools-env-'));
+ const envFile=path.join(envDir,'test.env');
+ fs.writeFileSync(envFile,'CUSTOM_SECRET=xyz\nGOOGLE_CLOUD_PROJECT=my-proj\n');
+ try{
+  const filtered=terminalEnvironment({
+   PATH:'bin',
+   ANTHROPIC_API_KEY:'sk-ant-1',
+   anthropic_workspace_id:'ws-1',
+   OPENAI_API_KEY:'sk-1',
+   GEMINI_API_KEY:'g-1',
+   GOOGLE_APPLICATION_CREDENTIALS:'sa.json',
+   GOOGLE_CLOUD_PROJECT:'my-proj',
+   GITHUB_PERSONAL_ACCESS_TOKEN:'ghp_1',
+   S3_API_ACCESS_TOKEN:'s3-tok',
+   EXTRA_BLOCKED:'drop-me',
+   ADE_MCP_TOOL_TOKEN:'tok',
+   ADE_CLAUDE_TOOL_TOKEN:'tok2',
+   CUSTOM_SECRET:'xyz',
+   TAURI_SIGNING_PRIVATE_KEY:'keep-build-var',
+   ADE_ENV_FILE:envFile,
+   ADE_TERMINAL_KEEP_ENV:'GOOGLE_CLOUD_PROJECT',
+   ADE_TERMINAL_STRIP_ENV:'EXTRA_BLOCKED',
+  });
+  assert.equal(filtered.PATH,'bin');
+  assert.equal(filtered.TAURI_SIGNING_PRIVATE_KEY,'keep-build-var');
+  assert.equal(filtered.GOOGLE_CLOUD_PROJECT,'my-proj');
+  for(const secret of ['ANTHROPIC_API_KEY','anthropic_workspace_id','OPENAI_API_KEY','GEMINI_API_KEY','GOOGLE_APPLICATION_CREDENTIALS','GITHUB_PERSONAL_ACCESS_TOKEN','S3_API_ACCESS_TOKEN','EXTRA_BLOCKED','ADE_MCP_TOOL_TOKEN','ADE_CLAUDE_TOOL_TOKEN','CUSTOM_SECRET']){
+   assert.equal(secret in filtered,false,`${secret} must be withheld`);
+  }
+  // 실제 스폰에서도 비밀 환경변수가 셸에 보이지 않아야 한다.
+  const tools=createTools({projectRoot:root,env:{...process.env,ANTHROPIC_API_KEY:'should-not-leak',GITHUB_PERSONAL_ACCESS_TOKEN:'should-not-leak-gh',ADE_VISIBLE_CHECK:'visible-ok'}});
+  try{
+   const command=process.platform==='win32'
+    ?'Write-Output "ant=$($env:ANTHROPIC_API_KEY)|gh=$($env:GITHUB_PERSONAL_ACCESS_TOKEN)|ok=$($env:ADE_VISIBLE_CHECK)"'
+    :'echo "ant=$ANTHROPIC_API_KEY|gh=$GITHUB_PERSONAL_ACCESS_TOKEN|ok=$ADE_VISIBLE_CHECK"';
+   const result=await tools.find(tool=>tool.name==='terminal').execute('env-check',{command});
+   assert.match(result.content[0].text,/ant=\|gh=\|ok=visible-ok/);
+  }finally{await tools.dispose();}
+ }finally{fs.rmSync(envDir,{recursive:true,force:true});}
+});
+
+test('createTools with readOnly removes terminal, browser, computer, preview, connections, mcp_tool, and send_message',async()=>{
+ const tools=createTools({projectRoot:root,readOnly:true,sendMessage:async()=>({queued:true})});
+ try{
+  assert.deepEqual(tools.map(tool=>tool.name),['progress']);
+  assert.deepEqual(await tools.capabilities(),{readOnly:true});
  }finally{await tools.dispose();}
 });

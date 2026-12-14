@@ -73,7 +73,7 @@ test('one instruction runs agenda, two opinions, decision and finish in order',a
  assert.equal(result.dispatched,true);assert.equal(result.round,1);assert.equal(result.roundsLeft,1);
  assert.deepEqual(result.opinions.map(o=>[o.provider,o.model,o.thinkingLevel,o.status,o.opinion]),[['gemini','gemini-4-argon','medium','completed','gemini opinion'],['claude','claude-opus-5-5','medium','completed','claude opinion']]);
  const [delegation]=h.delegations();assert.equal(delegation.args.tasks.length,2);assert.equal(delegation.args.triad.round,1);
- assert.ok(delegation.args.tasks.every(task=>task.attention==='normal'&&/read-only/.test(task.instruction)&&task.instruction.includes('캐시를 메모리에 둘지')&&task.instruction.includes('src/cache.mjs')));
+ assert.ok(delegation.args.tasks.every(task=>task.attention==='normal'&&task.readOnly===true&&/read-only/.test(task.instruction)&&task.instruction.includes('캐시를 메모리에 둘지')&&task.instruction.includes('src/cache.mjs')));
  assert.deepEqual(await h.conclude({decision:'디스크에 둔다',basis:'두 의견이 일치'}),{recorded:true,guidance:'Continue the work or give the final answer. Report which models contributed and any that failed or were unavailable.'});
  h.triad.runSettled({text:'디스크 캐시로 구현했습니다.'});
  assert.deepEqual(h.phases(),['started','agenda','round_started','round_finished','decided','finished']);

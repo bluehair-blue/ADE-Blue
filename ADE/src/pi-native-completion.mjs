@@ -10,9 +10,31 @@ const hints = {
   bug: '문제와 재현 방법을 직접 입력하세요',
 };
 const argumentCommands = new Set(['model', 'thinking', 'login', ...Object.keys(hints)]);
-// /model 목록의 묶음은 설정의 연결이다. 연결 목록 밖 공급자의 모델은 공급자 이름으로 따로 묶는다.
+// /model 목록의 묶음은 설정의 연결이다. 같은 공급자를 공유하는 후행 연결(예: Gemini와 Carbon의 google-vertex)은
+// 앞선 첫 연결로 합쳐 중복 표시를 막고, 후행 연결의 id는 검색 별칭으로 남겨 둔다.
 // Claude Code를 실행하는 연결은 Pi 메인의 모델을 담지 않는다(그 공급자의 모델은 다른 묶음이나 공급자 묶음으로 간다).
-const families = () => configuredConnections().map(connection => {const claudeCli = transportOf(connection) === CLAUDE_CLI_TRANSPORT; return {label: connection.label, key: connection.id, accepts: p => !claudeCli && p === connection.provider, claudeCli};});
+const families = (connections = configuredConnections()) => {
+  const result = [];
+  for (const connection of connections) {
+    const claudeCli = transportOf(connection) === CLAUDE_CLI_TRANSPORT;
+    if (!claudeCli) {
+      const existing = result.find(group => !group.claudeCli && group.provider === connection.provider);
+      if (existing) {
+        if (!existing.aliases.includes(connection.id)) existing.aliases.push(connection.id);
+        continue;
+      }
+    }
+    result.push({
+      label: connection.label,
+      key: connection.id,
+      aliases: [connection.id],
+      provider: connection.provider,
+      accepts: p => !claudeCli && p === connection.provider,
+      claudeCli,
+    });
+  }
+  return result;
+};
 
 /** Only an actual editor submission can authorize the subsequent reasoning dialog. */
 export function createNativeReasoningSelection(pi) {
@@ -73,7 +95,7 @@ export class ArgumentCompletionEditor extends CustomEditor {
 }
 
 /** Public-provider decorator: never changes session, credentials, or command handlers. */
-export function createNativeArgumentCompletion(base, {allowProvider = () => true, onContinue = () => {}} = {}) {
+export function createNativeArgumentCompletion(base, {allowProvider = () => true, onContinue = () => {}, connections} = {}) {
   const actions = new WeakMap();
   function tagged(item, action) {
     const copy = {...item};
@@ -108,15 +130,27 @@ export function createNativeArgumentCompletion(base, {allowProvider = () => true
         const catalog = await base.getSuggestions(['/model '], 0, 7, {...options, force: false});
         if (options.signal.aborted) return null;
         const models = (catalog?.items ?? []).filter(item => allowProvider(item.value.split('/')[0]));
-        const groups = families().map(family => ({...family, models: models.filter(item => family.accepts(item.value.split('/')[0]))}));
-        for (const item of models) {
-          const provider = item.value.split('/')[0];
-          if (!groups.some(group => group.accepts(provider))) groups.push({label: provider, key: provider, accepts: p => p === provider, models: models.filter(m => m.value.startsWith(`${provider}/`))});
+        const configured = connections ?? configuredConnections();
+        const groups = families(configured).map(family => ({...family, models: models.filter(item => family.accepts(item.value.split('/')[0]))}));
+        // 설정에 연결을 적어 둔 설치에서는 연결 목록 밖 공급자(예: 로그인이 남은 github-copilot, openai-codex)를
+        // /model 그룹 목록에 자동 추가하지 않는다. 연결이 비어 있거나 어느 그룹에도 모델이 없을 때만 Pi 가용 공급자를 펼친다.
+        if (!configured.length || !groups.some(group => group.models.length > 0)) {
+          for (const item of models) {
+            const provider = item.value.split('/')[0];
+            if (!groups.some(group => group.accepts(provider))) {
+              groups.push({label: provider, key: provider, aliases: [provider], provider, accepts: p => p === provider, models: models.filter(m => m.value.startsWith(`${provider}/`))});
+            }
+          }
         }
         const search = (arg ?? '').trim().toLowerCase();
-        const selected = groups.find(group => search === group.key || search.startsWith(`${group.key} `) || search.startsWith(`${group.key}/`));
+        const matchedAlias = group => group.aliases.find(alias => search === alias || search.startsWith(`${alias} `) || search.startsWith(`${alias}/`));
+        let selected, matchedKey;
+        for (const group of groups) {
+          const hit = matchedAlias(group);
+          if (hit) { selected = group; matchedKey = hit; break; }
+        }
         if (selected) {
-          const filter = search.slice(selected.key.length).replace(/^[ /]+/, '');
+          const filter = search.slice(matchedKey.length).replace(/^[ /]+/, '');
           const items = selected.models.filter(item => `${item.value} ${item.label}`.toLowerCase().includes(filter));
           if (!items.length) return {prefix: arg ?? '', items: [replacement(text, {value: arg ?? '', label: selected.label, description: selected.models.length ? '일치하는 모델 없음' : '현재 Pi 메인에서 사용 가능한 모델 없음'}, false, true)]};
           return {prefix: arg ?? '', items: items.map(item => replacement(`${indent}/model ${item.value}`, item))};
@@ -128,7 +162,7 @@ export function createNativeArgumentCompletion(base, {allowProvider = () => true
           return wrapNative({...result, items: result.items.filter(item => allowProvider(item.value.split('/')[0]))}, {exact, command});
         };
         if (search.includes('/')) return nativeModels();
-        const matching = groups.filter(group => !search || `${group.label} ${group.key}`.toLowerCase().includes(search));
+        const matching = groups.filter(group => !search || `${group.label} ${group.aliases.join(' ')}`.toLowerCase().includes(search));
         if (!matching.length) return nativeModels();
         return {prefix: arg ?? '', items: matching.map(group => replacement(`${indent}/model ${group.key} `, {
           value: `${group.key} `, label: group.label,

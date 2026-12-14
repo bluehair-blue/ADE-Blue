@@ -530,25 +530,90 @@ export function conversationLibrary(runtime,db,{onCopyMark}={}){
    const meta=readResumeMeta(row.transcript_path,stat,mapped.title);
    return {...mapped,projectId:project.id,title:meta.title,messageCount:meta.messageCount,cwd:row.cwd,store:row.store};
   },
-  resolvePiConversation(id,{projects,workers}){
+  resolvePiConversation(id,{projects,workers,projectId}={}){
    if(typeof id!=='string'||!id)return null;
-   if(/^[a-f0-9]{64}$/.test(id)){const direct=this.findPiConversation(id,{projects,workers});if(direct)return direct;}
-   let resolved;try{resolved=resolve(id,projects,workers);}catch{return null;}
+   const isHexKey=/^[a-f0-9]{64}$/.test(id);
+   if(isHexKey){const direct=this.findPiConversation(id,{projects,workers});if(direct)return direct;}
    const withMains=attachResumeWorkers(projects,workers);
-   let conv=resolved?.conversationRow;
-   if(!isValidPiRow(conv,withMains)){
-    const runRow=db.runRow(id);
-    if(runRow?.parent_conversation_id){
-     const parentConv=refreshOneConversation(db.conversation(runRow.parent_conversation_id),workers);
-     if(isValidPiRow(parentConv,withMains))conv=parentConv;
+   const formatConv=(conv,project)=>{
+    const mapped=mapConversation(conv,projects,workers);
+    let stat;try{stat=fs.statSync(conv.transcript_path);}catch{return null;}
+    const meta=readResumeMeta(conv.transcript_path,stat,mapped.title);
+    return {...mapped,projectId:project.id,title:meta.title,messageCount:meta.messageCount,cwd:conv.cwd,store:conv.store};
+   };
+   const resolveByNative=()=>{
+    const candidates=[];
+    for(const raw of db.conversationsByNativeSessionId(id,{store:'pi'})){
+     const conv=refreshOneConversation(raw,workers);
+     const project=isValidPiRow(conv,withMains);
+     if(project)candidates.push({conv,project});
     }
+    if(!candidates.length)return null;
+    if(projectId){
+     const matched=candidates.filter(c=>c.project.id===projectId);
+     if(matched.length)return formatConv(matched[0].conv,matched[0].project);
+     return formatConv(candidates[0].conv,candidates[0].project);
+    }
+    const projectIds=new Set(candidates.map(c=>c.project.id));
+    if(projectIds.size>1)throw Object.assign(Error('같은 세션 ID가 여러 프로젝트에 있습니다. 프로젝트를 함께 지정하세요.'),{status:409});
+    return formatConv(candidates[0].conv,candidates[0].project);
+   };
+   const resolveByRunOrKey=(resolved,lookupId=id)=>{
+    let conv=resolved?.conversationRow;
+    if(!isValidPiRow(conv,withMains)){
+     const runRow=db.runRow(lookupId);
+     if(runRow?.parent_conversation_id){
+      const parentConv=refreshOneConversation(db.conversation(runRow.parent_conversation_id),workers);
+      if(isValidPiRow(parentConv,withMains))conv=parentConv;
+     }
+    }
+    const project=isValidPiRow(conv,withMains);
+    return project?formatConv(conv,project):null;
+   };
+   const resolveOnceOrTask=()=>{
+    const direct=resolveOnce(id,projects,workers);
+    if(direct){
+     const hit=resolveByRunOrKey(direct,id);
+     if(hit)return hit;
+    }
+    if(preferNative){
+     const taskKey='task:'+id;
+     const asTask=resolveOnce(taskKey,projects,workers);
+     if(asTask){
+      const hit=resolveByRunOrKey(asTask,taskKey);
+      if(hit)return hit;
+     }
+    }
+    return null;
+   };
+   if(!walked)scan(projects,workers,{store:'pi',checkFiles:false});
+   else{const known=new Map();syncPending(workers,known);}
+   const preferNative=!id.startsWith('run:')&&!id.startsWith('task:');
+   if(preferNative){
+    const hit=resolveByNative();
+    if(hit)return hit;
    }
-   const project=isValidPiRow(conv,withMains);
-   if(!project)return null;
-   const mapped=mapConversation(conv,projects,workers);
-   let stat;try{stat=fs.statSync(conv.transcript_path);}catch{return null;}
-   const meta=readResumeMeta(conv.transcript_path,stat,mapped.title);
-   return {...mapped,projectId:project.id,title:meta.title,messageCount:meta.messageCount,cwd:conv.cwd,store:conv.store};
+   const firstHit=resolveOnceOrTask();
+   if(firstHit)return firstHit;
+   if(!preferNative){
+    const hit=resolveByNative();
+    if(hit)return hit;
+   }
+   // findPiConversation이 이미 전체 스캔을 끝냈다면 중복 스캔하지 않는다.
+   if(isHexKey)return null;
+   // 아직 DB에 반영되지 않은 새 Pi 세션 파일이 있을 때만 전체 스캔을 한 번 수행한다.
+   scan(projects,workers,{full:true,store:'pi'});
+   if(preferNative){
+    const hit=resolveByNative();
+    if(hit)return hit;
+   }
+   const secondHit=resolveOnceOrTask();
+   if(secondHit)return secondHit;
+   if(!preferNative){
+    const hit=resolveByNative();
+    if(hit)return hit;
+   }
+   return null;
   },
   resumeCatalog({projects,workers}){
    const items=scan(projects,workers,{store:'pi',checkFiles:true});

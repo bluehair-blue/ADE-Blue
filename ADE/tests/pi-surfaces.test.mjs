@@ -20,3 +20,31 @@ test('native Terminal command chooses first tab, vertical/right and horizontal/d
  await fs.writeFile(path.join(dir,'peer.json'),JSON.stringify({id:'peer',pid:123}));const right=await invoke('right');assert.ok(right.args.includes('split-pane'));assert.ok(right.args.includes('-V'));const down=await invoke('down');assert.ok(down.args.includes('-H'));const tab=await invoke('tab');assert.ok(tab.args.includes('new-tab'));assert.ok(tab.args.includes('-SurfaceId'));
 });
 
+test('create invalidates stale process snapshot so newly spawned surface is reported alive immediately',{skip:process.platform!=='win32'},async t=>{
+ const runtime=await fs.mkdtemp(path.join(os.tmpdir(),'ade-surfaces-live-'));
+ t.after(()=>fs.rm(runtime,{recursive:true,force:true}));
+ const {spawn,execFile}=await import('node:child_process');
+ const {promisify}=await import('node:util');
+ const run=promisify(execFile);
+ const ps=path.join(process.env.SystemRoot,'System32','WindowsPowerShell','v1.0','powershell.exe');
+ // 기존 표면 목록 조회로 3초 processSnapshot 캐시를 먼저 채운다.
+ await fs.mkdir(path.join(runtime,'pi-surfaces'),{recursive:true});
+ await fs.writeFile(path.join(runtime,'pi-surfaces','old.json'),JSON.stringify({id:'old',pid:process.pid,startedAt:'1999-01-01T00:00:00.0000000Z',status:'ready'}));
+ let child;
+ t.after(()=>{if(child&&!child.killed)try{child.kill();}catch{}});
+ const manager=new PiSurfaces({
+  runtime,appRoot:process.cwd(),server:'http://127.0.0.1:47950',
+  launch:async({record})=>{
+   child=spawn(process.execPath,['-e','setTimeout(()=>{},15000)'],{windowsHide:true,stdio:'ignore'});
+   const {stdout}=await run(ps,['-NoProfile','-Command',`(Get-Process -Id ${child.pid}).StartTime.ToUniversalTime().ToString('o')`],{windowsHide:true});
+   const file=path.join(runtime,'pi-surfaces',record.id+'.json');
+   const saved=JSON.parse(await fs.readFile(file,'utf8'));
+   await fs.writeFile(file,JSON.stringify({...saved,pid:child.pid,startedAt:stdout.trim(),status:'starting'}));
+  },
+ });
+ await manager.list();
+ const created=await manager.create({id:'fresh-live',layout:'tab'});
+ assert.equal(created.alive,true,'newly spawned process must not be masked as closed by stale snapshot cache');
+ assert.equal(created.status,'launching');
+});
+

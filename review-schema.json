@@ -13,15 +13,15 @@
     "summary": { "type": ["string", "null"] },
     "sourceSignature": { "description": "만드는 쪽이 같은 입력을 알아보는 값. 위젯은 쓰지 않는다.", "type": ["string", "null"] },
     "userActions": {
-      "description": "'내가 할 일' 구역. 3개까지.",
+      "description": "'내가 할 일' 구역. 최대 10개. 위젯은 기본 3개를 보이고 나머지는 '더보기'로 펼친다.",
       "type": "array",
-      "maxItems": 3,
+      "maxItems": 10,
       "items": { "$ref": "#/$defs/action" }
     },
     "codexActions": {
-      "description": "'에이전트가 이어갈 일' 구역. 3개까지. 이름은 이전 파일과 맞추려고 그대로 둔다.",
+      "description": "'에이전트가 이어갈 일' 구역. 최대 10개. 위젯은 기본 3개를 보이고 나머지는 '더보기'로 펼친다. 이름은 이전 파일과 맞추려고 그대로 둔다.",
       "type": ["array", "null"],
-      "maxItems": 3,
+      "maxItems": 10,
       "items": { "$ref": "#/$defs/action" }
     },
     "limitations": { "type": ["array", "null"], "items": { "type": "string" } }

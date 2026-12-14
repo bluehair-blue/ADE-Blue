@@ -24,3 +24,14 @@ export function loadEnvFile({env=process.env,files:targets=envFiles(env)}={}){
  }
  return {files,loaded};
 }
+
+/** .env 파일들에 비어 있지 않게 선언된 키 이름만 돌려준다(값은 반환하지 않는다). */
+export function envFileKeyNames({env=process.env,files:targets=envFiles(env)}={}){
+ const names=new Set();
+ for(const target of targets){
+  let text;
+  try{text=fs.readFileSync(target,'utf8');}catch{continue;}
+  for(const [key,value] of Object.entries(parseEnv(text.replace(/^\uFEFF/,''))))if(value!=='')names.add(key);
+ }
+ return [...names];
+}

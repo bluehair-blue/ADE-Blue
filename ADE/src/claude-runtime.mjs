@@ -10,6 +10,7 @@ import {redact} from './prompt.mjs';
 import {writeRequestRecord,debugRequestRecord} from './request-records.mjs';
 import {ANTHROPIC_MODELS} from '@earendil-works/pi-ai/providers/anthropic.models';
 import {claudeExecutable} from './connections.mjs';
+import {claudeEffort,claudeSubscriptionEnvironment} from './claude-cli.mjs';
 import {routing} from './config.mjs';
 // Claude Code의 Chrome 연결이 여는 MCP 서버. 서버 이름으로 허용하면 그 도구 전부(클릭, 입력, 스크립트 실행 포함)가 허용된다.
 const CHROME_SERVER='mcp__claude-in-chrome';
@@ -36,7 +37,11 @@ export function readClaudeSnapshot(projectPath,sessionId,{configDir=process.env.
  return {source:'official_cli_session_prompt_snapshot',snapshots,attachments};
 }
 
-export async function runClaude({worker,project,promptText,message,runtimeDir,runId,onEvent=()=>{},onRateLimit=()=>{},tools=[],sessionId,sessionFile,signal,spawnProcess=spawn,requestParts=false,chrome=routing.claudeChrome}){
+// 비인증 읽기 전용 웹 조사 도구(WebSearch, WebFetch)는 기본 포함한다. 로그인된 개인 브라우저를 여는 Chrome 연결과 성격이 다르다.
+export const CLAUDE_NATIVE_TOOLS=Object.freeze(['Read','Write','Edit','Glob','Grep','WebSearch','WebFetch']);
+export const CLAUDE_READ_ONLY_NATIVE_TOOLS=Object.freeze(['Read','Glob','Grep','WebSearch','WebFetch']);
+export const CLAUDE_READ_ONLY_DISALLOWED_TOOLS=Object.freeze(['Write','Edit','MultiEdit','NotebookEdit','Bash','PowerShell']);
+export async function runClaude({worker,project,promptText,message,runtimeDir,runId,onEvent=()=>{},onRateLimit=()=>{},onStreamEvent=()=>{},tools=[],sessionId,sessionFile,signal,spawnProcess=spawn,requestParts=false,chrome=routing.claudeChrome,readOnly=!!worker?.readOnly}){
  const debug=createDebugLogger({runtimeDir,component:'claude-runtime',context:{workerId:worker.id,projectId:project.id,runId,sessionId}});debug.write('native.initialize',{model:worker.model,resume:!!(sessionId||sessionFile)});
  const emit=async(type,data={})=>onEvent({type,...redact(data)});
  const token=crypto.randomBytes(32).toString('hex');
@@ -59,15 +64,15 @@ export async function runClaude({worker,project,promptText,message,runtimeDir,ru
  await listenOnSafePort(bridge,0,'127.0.0.1');
  const id=sessionId||sessionFile||crypto.randomUUID(),resume=!!(sessionId||sessionFile);
  const mcp={mcpServers:{ade:{command:process.execPath,args:[path.join(import.meta.dirname,'claude-mcp.mjs')]}}};
- const nativeTools=['Read','Write','Edit','Glob','Grep'],chromeTools=chromeAllowedTools(chrome);
- const args=['--print','--setting-sources=','--strict-mcp-config','--mcp-config',JSON.stringify(mcp),'--settings','{"disableAllHooks":true,"autoMemoryEnabled":false,"disableClaudeAiConnectors":true}','--disable-slash-commands','--system-prompt',promptText,'--system-prompt-snapshot','on','--tools',nativeTools.join(','),'--allowedTools',[...nativeTools,...tools.map(t=>'mcp__ade__'+t.name),...chromeTools].join(','),
+ const nativeTools=readOnly?CLAUDE_READ_ONLY_NATIVE_TOOLS:CLAUDE_NATIVE_TOOLS,chromeTools=readOnly?[]:chromeAllowedTools(chrome);
+ const args=['--print','--setting-sources=','--strict-mcp-config','--mcp-config',JSON.stringify(mcp),'--settings','{"disableAllHooks":true,"autoMemoryEnabled":false,"disableClaudeAiConnectors":true}','--disable-slash-commands','--system-prompt',promptText,'--system-prompt-snapshot','on','--tools',nativeTools.join(','),...(readOnly?['--disallowedTools',CLAUDE_READ_ONLY_DISALLOWED_TOOLS.join(',')]:[]),'--allowedTools',[...nativeTools,...tools.map(t=>'mcp__ade__'+t.name),...chromeTools].join(','),
   // Chrome 연결은 설정으로 켠 때만 준다. 꺼 둘 때는 CLI에 저장된 기본값이 켜져 있어도 싣지 않게 한다.
-  chromeTools.length?'--chrome':'--no-chrome','--output-format','stream-json','--verbose','--include-partial-messages',...(worker.model?['--model',worker.model]:[]),'--effort',worker.thinkingLevel||'medium',resume?'--resume':'--session-id',id];
+  chromeTools.length?'--chrome':'--no-chrome','--output-format','stream-json','--verbose','--include-partial-messages',...(worker.model?['--model',worker.model]:[]),'--effort',claudeEffort(worker.thinkingLevel||'medium'),resume?'--resume':'--session-id',id];
  const dir=path.join(runtimeDir,'workers',worker.id,'requests');fs.mkdirSync(dir,{recursive:true});const requestId=Date.now()+'-'+crypto.randomUUID();
  const record={id:requestId,at:new Date().toISOString(),workerId:worker.id,provider:worker.provider,model:worker.model,transport:'official-claude-cli',systemPrompt:promptText,snapshotMissing:true,payload:{user:message,tools:[...nativeTools,...tools.map(t=>({name:t.name,description:t.description,inputSchema:t.parameters})),...chromeTools.map(name=>({name,declaredBy:'claude-code-chrome'}))]},auditScope:'Exact app-supplied system text, user input and tool declarations. Official CLI internal transport is not intercepted.'};
  const store=()=>writeRequestRecord(dir,requestId,redact(record),{parts:requestParts});
  debug.write('provider.request',debugRequestRecord(record,store()),{context:{requestId,sessionId:id}});await emit('request',{id:requestId,at:record.at,systemPrompt:promptText});
- const env={...nativeExecutionEnvironment(worker),CLAUDE_CODE_DISABLE_AUTO_MEMORY:'1',ENABLE_CLAUDEAI_MCP_SERVERS:'false',ADE_CLAUDE_TOOL_URL:`http://127.0.0.1:${bridge.address().port}`,ADE_CLAUDE_TOOL_TOKEN:token};delete env.CLAUDECODE;delete env.ANTHROPIC_API_KEY;delete env.ANTHROPIC_AUTH_TOKEN;delete env.ANTHROPIC_WORKSPACE_ID;
+ const env={...claudeSubscriptionEnvironment(nativeExecutionEnvironment(worker)),ADE_CLAUDE_TOOL_URL:`http://127.0.0.1:${bridge.address().port}`,ADE_CLAUDE_TOOL_TOKEN:token};
  let child;
  try{return await new Promise((resolve,reject)=>{
   const executable=claudeExecutable()??'claude';child=spawnProcess(executable,args,{cwd:project.path,env,windowsHide:true,stdio:['pipe','pipe','pipe']});debug.write('native.spawn',{pid:child.pid,executable,args,cwd:project.path},{context:{sessionId:id,requestId}});let buffer='',stderr='',text='',usage,providerStopReason,resultSeen=false,settled=false;const calls=new Map();
@@ -76,8 +81,10 @@ export async function runClaude({worker,project,promptText,message,runtimeDir,ru
   child.stdout.on('data',chunk=>{buffer+=chunk;const lines=buffer.split(/\r?\n/);buffer=lines.pop();for(const line of lines){if(!line.trim())continue;let e;try{e=JSON.parse(line);}catch{debug.write('native.stdout.unparsed',{line});continue;}debug.write('native.stdout',e,{context:{sessionId:e.session_id??id,requestId}});
    if(e.session_id&&(e.type==='result'||e.type==='system'&&e.subtype==='init'))void emit('native_session',{nativeSessionId:e.session_id});
    if(e.type==='rate_limit_event'&&e.rate_limit_info){try{onRateLimit(e.rate_limit_info);}catch{}}
+   if(e.type==='stream_event'&&e.event){try{onStreamEvent(e.event);}catch{}}
    if(e.type==='stream_event'&&e.event?.delta?.type==='text_delta'){text+=e.event.delta.text;void emit('output',{delta:e.event.delta.text});}
    if(e.type==='stream_event'&&e.event?.delta?.stop_reason)providerStopReason=e.event.delta.stop_reason;if(e.type==='assistant'&&e.message?.stop_reason)providerStopReason=e.message.stop_reason;
+   if(e.type==='assistant'&&e.message?.usage){try{onStreamEvent({type:'assistant_usage',usage:e.message.usage});}catch{}}
    if(e.type==='assistant')for(const b of e.message?.content??[]){if(b.type==='tool_use'&&!b.name.startsWith('mcp__')){calls.set(b.id,b.name);void emit('tool_start',{toolCallId:b.id,name:b.name,args:b.input});}if(b.type==='text'&&!text)text=b.text;}
    if(e.type==='user')for(const b of e.message?.content??[])if(b.type==='tool_result'&&calls.has(b.tool_use_id)){void emit('tool_end',{toolCallId:b.tool_use_id,name:calls.get(b.tool_use_id),result:{content:b.content},isError:!!b.is_error});calls.delete(b.tool_use_id);}
    if(e.type==='result'){resultSeen=true;usage=e.usage;const actual=readClaudeSnapshot(project.path,e.session_id??id);record.snapshotMissing=!actual?.snapshots?.length;if(actual){record.actual=actual;record.auditScope='App-supplied input plus official CLI recorded system prompt, tool schemas and rendered native attachments. Account-context values and authentication headers omitted.';}debug.write('provider.audit',debugRequestRecord(record,store()),{context:{requestId,sessionId:e.session_id??id}});void emit('request_audit_updated',{id:requestId,snapshotMissing:record.snapshotMissing});const limited=['max_tokens','length'].includes(e.stop_reason??providerStopReason)||e.subtype==='error_max_output_tokens';void emit('usage',{usage,stopReason:limited?'length':e.is_error?'error':'stop',nativeStopReason:e.stop_reason??providerStopReason});if(limited)finish(Error('Provider output limit reached; partial output and original session are preserved.'));else if(e.is_error)finish(Error((e.errors??[e.result||'Claude request failed']).join('\n')));else finish(null,{text:e.result??text,sessionId:e.session_id??id,usage});}

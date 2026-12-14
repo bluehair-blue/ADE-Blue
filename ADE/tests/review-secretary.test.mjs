@@ -185,3 +185,81 @@ test('a standard input that stays open and silent is named as the reason for wai
  assert.equal(await main(['--ask','q'],{stdin:pipedInput(''),stdout:sink(),stderr:closed,runtimeFactory:fakeRuntime([ok('x')]).factory,agyFirst:async()=>({status:'skipped'}),stdinNoticeMs:10}),0);
  assert.doesNotMatch(closed.text,/표준 입력/);
 });
+
+test('Claude Fable 5.2 xhigh/max blocks paid Anthropic API fallback when Claude CLI cannot answer, while Opus/Fable high still fall back',async t=>{
+ const skipAgy=async()=>({status:'skipped'});
+ for(const [label,argv,cliResult] of [
+  ['exhausted xhigh',['--ask','q','--model','claude/claude-fable-5-2','--thinking','xhigh'],async()=>({status:'exhausted',model:'claude-fable-5-2',recheckAt:Date.now()+3600_000,message:'429 rate limit'})],
+  ['reserve_low xhigh',['--ask','q','--model','claude/claude-fable-5-2','--thinking','xhigh'],async()=>({status:'reserve_low',model:'claude-fable-5-2',remaining:0.04,recheckAt:Date.now()+3600_000})],
+  ['logged_out xhigh',['--ask','q','--model','claude/claude-fable-5-2','--thinking','xhigh'],async()=>({status:'logged_out',model:'claude-fable-5-2',message:'Run claude auth login'})],
+  ['missing xhigh',['--ask','q','--model','anthropic/claude-fable-5-2','--thinking','xhigh'],async()=>({status:'missing',model:'claude-fable-5-2',message:'실행 파일을 찾지 못했습니다.'})],
+  ['thrown max',['--ask','q','--model','claude/claude-fable-5-2','--thinking','max'],async()=>{throw new Error('quota file locked');}],
+ ]){
+  let opened=0;
+  const stdout=sink(),stderr=sink();
+  const code=await main(argv,{stdin:pipedInput(''),stdout,stderr,runtimeFactory:async options=>{opened++;return fakeRuntime([ok('never')]).factory(options);},agyFirst:skipAgy,claudeCliFirst:cliResult});
+  assert.equal(code,1,label);
+  assert.equal(opened,0,`${label}: runtimeFactory must never open for paid API fallback`);
+  assert.equal(stdout.text,'',label);
+  assert.match(stderr.text,/검토 비서 실패: .+유료 API 폴백 차단/,label);
+ }
+
+ // 실제 tryClaudeCliFirst와 연동: 5% 미만(4%) 기록 시 runReview를 열지 않고 차단
+ const {tryClaudeCliFirst}=await import('../src/claude-cli.mjs');
+ const quotaDir=tempDir(t),fixedNow=1_797_000_000_000;
+ fs.writeFileSync(path.join(quotaDir,'claude-quota.json'),JSON.stringify({weekly:{utilization:0.96,remaining:0.04,resetAt:fixedNow+3_600_000},checkedAt:fixedNow}));
+ let realOpened=0;
+ const realErr=sink();
+ const realCode=await main(['--ask','q','--model','claude/claude-fable-5-2','--thinking','xhigh'],{
+  stdin:pipedInput(''),stdout:sink(),stderr:realErr,
+  runtimeFactory:async options=>{realOpened++;return fakeRuntime([ok('never')]).factory(options);},
+  agyFirst:skipAgy,
+  claudeCliFirst:input=>tryClaudeCliFirst({enabled:true,exe:'claude.exe',runtimeDir:quotaDir,reserveRatio:0.05,now:()=>fixedNow,run:async()=>{throw new Error('should not spawn');},...input}),
+ });
+ assert.equal(realCode,1);
+ assert.equal(realOpened,0);
+ assert.match(realErr.text,/Claude CLI 주간 잔여 4% · 유료 API 폴백 차단/);
+
+ // Opus 5.5 high 및 Fable 5.2 high는 CLI 소진 시 기존 연결 폴백 허용
+ for(const [label,modelArg] of [['opus high','claude/claude-opus-5-5'],['fable high','claude/claude-fable-5-2']]){
+  const fallback=fakeRuntime([ok(`결론: ${label} 폴백`)]),out=sink(),err=sink();
+  assert.equal(await main(['--ask','q','--model',modelArg,'--thinking','high'],{stdin:pipedInput(''),stdout:out,stderr:err,runtimeFactory:fallback.factory,agyFirst:skipAgy,claudeCliFirst:async()=>({status:'exhausted',model:modelArg.split('/')[1],message:'429'})}),0,label);
+  assert.equal(out.text,`결론: ${label} 폴백\n`,label);
+  assert.equal(fallback.state.calls.length,1,label);
+ }
+});
+
+test('Opus 5.5 xhigh review falls back from Claude CLI to AGY(3p) before opening the runtime, while Fable xhigh skips AGY(3p) and blocks paid API',async()=>{
+ const skipAgy=async()=>({status:'skipped'});
+ // 1) Claude CLI 실패 → AGY(3p) 성공: runtimeFactory를 열지 않고 답을 낸다.
+ let opened=0;
+ const agy3pAsked=[],out=sink(),err=sink();
+ const code=await main(['--ask','핵심 점검','--model','claude/claude-opus-5-5','--thinking','xhigh'],{
+  stdin:pipedInput(''),stdout:out,stderr:err,
+  runtimeFactory:async options=>{opened++;return fakeRuntime([ok('never')]).factory(options);},
+  agyFirst:skipAgy,
+  claudeCliFirst:async()=>({status:'exhausted',model:'claude-opus-5-5',message:'429 rate limit'}),
+  agy3pFirst:async input=>{agy3pAsked.push(input);return {status:'ok',model:'claude-opus-5-5-high',thinking:'high',text:'결론: AGY 3p가 봄',usage:{input_tokens:10,output_tokens:5}};},
+ });
+ assert.equal(code,0);
+ assert.equal(opened,0);
+ assert.equal(out.text,'결론: AGY 3p가 봄\n');
+ assert.deepEqual([agy3pAsked[0].provider,agy3pAsked[0].model,agy3pAsked[0].thinking],['anthropic','claude-opus-5-5','xhigh']);
+ assert.match(err.text,/Claude CLI 한도 소진 · AGY\(3p\) 구독으로 전환/);
+ assert.match(err.text,/AGY\(3p\) 구독\/claude-opus-5-5-high · 추론 xhigh→high/);
+
+ // 2) Claude CLI와 AGY(3p) 모두 실패하면 기존 연결로 넘긴다.
+ const fallback=fakeRuntime([ok('결론: API 폴백')]),out2=sink(),err2=sink();
+ const code2=await main(['--ask','핵심 점검','--model','claude/claude-opus-5-5','--thinking','xhigh'],{
+  stdin:pipedInput(''),stdout:out2,stderr:err2,
+  runtimeFactory:fallback.factory,
+  agyFirst:skipAgy,
+  claudeCliFirst:async()=>({status:'exhausted',model:'claude-opus-5-5',message:'429 cli'}),
+  agy3pFirst:async()=>({status:'five_hour_low',model:'claude-opus-5-5-high',remaining:0.04,message:'3p low'}),
+ });
+ assert.equal(code2,0);
+ assert.equal(out2.text,'결론: API 폴백\n');
+ assert.equal(fallback.state.calls.length,1);
+ assert.match(err2.text,/Claude CLI 한도 소진/);
+ assert.match(err2.text,/AGY 5시간 잔여 4%/);
+});

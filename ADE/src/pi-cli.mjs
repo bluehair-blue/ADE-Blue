@@ -69,7 +69,8 @@ export async function launchPi(options,{connectMonitor=connectPiMonitor,hostFact
  const stopWatching=watchTerminalClose({reason:()=>getCloseReason(),quit:async()=>{if(mode)return mode.shutdown({confirmed:true});await host?.close();await monitor?.close?.();process.exit(0);}});
  // 프로젝트를 지정하지 않고 연 창은 첫 지시가 프로젝트를 정할 때까지 준비 상태 파일에 프로젝트를 적지 않는다. 적어 두면 같은 프로젝트를 지정해 다시 열 때 Start-PiSurface.ps1이 첫 지시 대기를 넘겨받아 이전 대화를 잇지 않는다.
  let assigned=!!options.projectId;
- const surface=(status,changes={})=>{debug.write('surface.status',{status,...changes});updateSurfaceState(options.surfaceState,{surfaceId:options.surfaceId,hostPid:process.pid,windowTitlePrefix:piWindowTitlePrefix(process.pid),status,...changes,...(assigned?{}:{projectId:null})});};
+ // 연결이 성립된 뒤에는 스테일 resumeKey가 상태 파일에 남지 않도록 비우고, 이어가기로 시작한 표면은 새 콘솔 재사용(idleFresh)에서 제외한다.
+ const surface=(status,changes={})=>{debug.write('surface.status',{status,...changes});updateSurfaceState(options.surfaceState,{surfaceId:options.surfaceId,hostPid:process.pid,windowTitlePrefix:piWindowTitlePrefix(process.pid),status,...(status!=='launching'?{resumeKey:null}:{}),...(options.resumeKey?{freshConsole:false}:{}),...changes,...(assigned?{}:{projectId:null})});};
  const base=new URL(options.server);
  const request=async(route,body,signal)=>{const response=await longOperationFetch(new URL(route,base),body===undefined?{signal}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...body,...(route==='/api/intake'?{surfaceId:options.surfaceId,provider:body.provider??options.provider,model:body.model??options.model,thinkingLevel:body.thinkingLevel??options.thinkingLevel}:{})})});const result=await response.json();if(!response.ok)throw Object.assign(Error(result.error?.message||result.error||'ADE '+response.status),{status:response.status});return result;};
  try{

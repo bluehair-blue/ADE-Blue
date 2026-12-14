@@ -7,7 +7,8 @@ import {EventEmitter} from 'node:events';
 import {PassThrough} from 'node:stream';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
-import {agyModelId,agyEnvironment,agyExecutable,readAgyResult,runAgyTurn,tryAgyFirst,agyBlockedUntil,agyFallbackLabel,AGY_RETRY_MS,AGY_RECHECK_MS,parseAgyUsage,probeAgyUsage,recordAgyUsage,readAgyWeeklyQuota,agyWeeklyReserveBlock,refreshAgyUsageInBackground} from '../src/agy-cli.mjs';
+import {agyModelId,agyQuotaGroup,agyEnvironment,clearStaleAgyAuthState,agyExecutable,readAgyResult,runAgyTurn,tryAgyFirst,agyBlockedUntil,agyFallbackLabel,AGY_RETRY_MS,AGY_RECHECK_MS,AGY_USAGE_TTL_MS,parseAgyUsage,probeAgyUsage,recordAgyUsage,readAgyWeeklyQuota,agyWeeklyReserveBlock,agyFiveHourExhaustedBlock,refreshAgyUsageInBackground,agy3pModelId,agy3pReviewModelId,isAgy3pModel,tryAgy3pFirst,tryAgy3pReview,agy3pUsageGate,ensureAgyUsage,agyFailureHead,AGY_3P_FIVE_HOUR_FLOOR,AGY_USAGE_WAIT_MS} from '../src/agy-cli.mjs';
+import {withSyncFileLock} from '../src/file-lock.mjs';
 import {buildAgyUsageReceipt,readAgyUsageToFile,EXIT_OK,EXIT_ERROR,EXIT_NEEDS_LOGIN,EXIT_MISSING} from '../../cli-usage/read-agy.mjs';
 
 function tempDir(t){const root=fs.mkdtempSync(path.join(os.tmpdir(),'ade-agy-test-'));t.after(()=>fs.rmSync(root,{recursive:true,force:true}));return root;}
@@ -40,9 +41,51 @@ test('only Gemini models at the four levels AGY sells become an AGY model id',()
  for(const [model,thinking] of [['claude-fable-5-2','high'],['gemini-4-neon','off'],['gemini-4-neon','minimal'],['gemini-4-neon','max'],[undefined,'high'],['gemini-4-neon',undefined]])assert.equal(agyModelId(model,thinking),null,`${model} ${thinking}`);
 });
 
-test('the AGY process does not inherit Google credentials or other providers\' keys',()=>{
- const kept=agyEnvironment({GOOGLE_APPLICATION_CREDENTIALS:'key.json',GOOGLE_CLOUD_PROJECT:'p',google_cloud_location:'global',CLOUDSDK_CONFIG:'c',GEMINI_API_KEY:'k',ANTHROPIC_API_KEY:'a',ANTHROPIC_WORKSPACE_ID:'w',OPENAI_API_KEY:'o',PATH:'bin',USERPROFILE:'home',GEMINI_PROMPT_PRIMARYWORKFLOWS:'x'});
- assert.deepEqual(kept,{PATH:'bin',USERPROFILE:'home',GEMINI_PROMPT_PRIMARYWORKFLOWS:'x'});
+test('the AGY process does not inherit Google credentials, AGY_ACP_* overrides, or other providers\' keys',()=>{
+ const kept=agyEnvironment({GOOGLE_APPLICATION_CREDENTIALS:'key.json',GOOGLE_CLOUD_PROJECT:'p',google_cloud_location:'global',CLOUDSDK_CONFIG:'c',GEMINI_API_KEY:'k',ANTHROPIC_API_KEY:'a',ANTHROPIC_WORKSPACE_ID:'w',OPENAI_API_KEY:'o',AGY_ACP_AUTH_METHOD:'gemini-api-key',agy_acp_storage:'file',ADE_AGY_ACP:'1',PATH:'bin',USERPROFILE:'home',GEMINI_PROMPT_PRIMARYWORKFLOWS:'x'});
+ assert.deepEqual(kept,{ADE_AGY_ACP:'1',PATH:'bin',USERPROFILE:'home',GEMINI_PROMPT_PRIMARYWORKFLOWS:'x'});
+});
+
+test('clearStaleAgyAuthState backs up stale key/platform ACP auth overrides and preserves other auth states',t=>{
+ const home=tempDir(t);
+ const authFile=path.join(home,'.gemini','antigravity-cli','cache','acp-auth-state.json');
+ fs.mkdirSync(path.dirname(authFile),{recursive:true});
+ // 없는 파일·synthetic 빈 env는 건드리지 않는다.
+ assert.equal(clearStaleAgyAuthState({env:{}}),false);
+ assert.equal(clearStaleAgyAuthState({env:{USERPROFILE:home}}),false);
+ // Google 구독 인증 상태는 유지한다.
+ fs.writeFileSync(authFile,JSON.stringify({methodId:'google-oauth'}));
+ assert.equal(clearStaleAgyAuthState({env:{USERPROFILE:home}}),false);
+ assert.equal(fs.existsSync(authFile),true);
+ // gemini-api-key 오버라이드는 .bak으로 비파괴 백업한다.
+ fs.writeFileSync(authFile,JSON.stringify({methodId:'gemini-api-key'}));
+ assert.equal(clearStaleAgyAuthState({env:{USERPROFILE:home}}),true);
+ assert.equal(fs.existsSync(authFile),false);
+ assert.equal(fs.existsSync(`${authFile}.bak`),true);
+ // 4096B 초과 파일은 건드리지 않는다.
+ fs.writeFileSync(authFile,JSON.stringify({methodId:'agent-platform',pad:'x'.repeat(5000)}));
+ assert.equal(clearStaleAgyAuthState({env:{USERPROFILE:home}}),false);
+ assert.equal(fs.existsSync(authFile),true);
+});
+
+test('withSyncFileLock cleans up lock file and recovers stale locks without failing on contention timeout',t=>{
+ const dir=tempDir(t),target=path.join(dir,'quota.json'),lock=`${target}.lock`;
+ const value=withSyncFileLock(target,()=>{
+  assert.equal(fs.existsSync(lock),true);
+  return 42;
+ });
+ assert.equal(value,42);
+ assert.equal(fs.existsSync(lock),false);
+ // 오래된 방치 잠금은 회수하고 진행한다.
+ fs.writeFileSync(lock,'stale-pid:1:abc\n');
+ const oldTime=new Date(Date.now()-10_000);
+ fs.utimesSync(lock,oldTime,oldTime);
+ assert.equal(withSyncFileLock(target,()=>'recovered',{staleMs:1000,timeoutMs:500}),'recovered');
+ assert.equal(fs.existsSync(lock),false);
+ // 신선한 잠금이 timeoutMs 안에 안 풀려도 에러를 던지지 않고 콜백을 실행한다(잠금 파일은 보존).
+ fs.writeFileSync(lock,'live-holder:999:def\n');
+ assert.equal(withSyncFileLock(target,()=>'best-effort',{staleMs:60_000,timeoutMs:40}),'best-effort');
+ assert.equal(fs.readFileSync(lock,'utf8'),'live-holder:999:def\n');
 });
 
 test('the executable is found from the environment, the setting, the installer folder, then PATH',t=>{
@@ -315,4 +358,303 @@ test('read-agy builds widget usage receipts for 5h/weekly, epoch 0, missing rese
   error=>error.code===EXIT_MISSING&&/AGY usage unavailable/.test(error.stderr)
  );
  assert.equal(fs.existsSync(cliOut),false);
+});
+
+test('agyQuotaGroup isolates gemini and 3p quota groups and enforces fresh 5h 0% veto without cross-group bleed',async t=>{
+ const runtimeDir=tempDir(t);
+ assert.equal(agyQuotaGroup('gemini-4-neon-high'),'gemini');
+ assert.equal(agyQuotaGroup('google/gemma-3'),'gemini');
+ assert.equal(agyQuotaGroup('claude-opus-5-5-high'),'3p');
+ assert.equal(agyQuotaGroup('openai/gpt-6-astra'),'3p');
+ assert.equal(agyQuotaGroup('o3-mini'),'3p');
+ assert.equal(agyQuotaGroup('unknown-model'),'all');
+ assert.equal(agyQuotaGroup(''),'all');
+
+ const now=Date.parse('2026-12-10T05:00:00Z');
+ const geminiWeeklyReset='2026-12-12T23:26:55Z';
+ const gemini5hReset='2026-12-10T05:38:18Z';
+ const sample=JSON.stringify({
+  status:'SUCCESS',
+  command:{name:'usage',data:{groups:[
+   {name:'Gemini Models',buckets:[
+    {id:'gemini-weekly',window:'weekly',remaining_fraction:0.15,reset_time:geminiWeeklyReset},
+    {id:'gemini-5h',window:'5h',remaining_fraction:0.88,reset_time:gemini5hReset},
+   ]},
+   {name:'Claude and GPT models',buckets:[
+    {id:'3p-weekly',window:'weekly',remaining_fraction:0.92},
+    {id:'3p-5h',window:'5h',remaining_fraction:1},
+   ]},
+  ]}},
+ });
+ const parsed=parseAgyUsage(sample);
+ assert.equal(parsed.weekly.remaining,0.15);
+ assert.equal(parsed.groups.gemini.weekly.remaining,0.15);
+ assert.equal(parsed.groups['3p'].weekly.remaining,0.92);
+ assert.equal(parsed.groups['3p'].fiveHour.remaining,1);
+
+ recordAgyUsage(runtimeDir,parsed,{now,reserveRatio:0.2});
+ // gemini 주간 < 20%여도 3p 그룹은 막히지 않고, unknown('all')은 막힌다.
+ assert.equal(agyWeeklyReserveBlock(runtimeDir,{now,reserveRatio:0.2,model:'gemini-4-neon-high'})?.group,'gemini');
+ assert.equal(agyWeeklyReserveBlock(runtimeDir,{now,reserveRatio:0.2,model:'claude-opus-5-5-high'}),null);
+ assert.equal(agyWeeklyReserveBlock(runtimeDir,{now,reserveRatio:0.2,model:'unknown-model'})?.group,'all');
+ assert.equal(readAgyWeeklyQuota(runtimeDir,{now,reserveRatio:0.2,model:'claude-opus-5-5-high'}).remaining,0.92);
+
+ // 반대로 gemini 주간이 넉넉하고 5시간 창이 신선한 실측에서 0%이면 gemini만 즉시 exhausted로 차단된다.
+ const freshZero=JSON.stringify({
+  status:'SUCCESS',
+  command:{name:'usage',data:{groups:[
+   {name:'Gemini Models',buckets:[
+    {id:'gemini-weekly',window:'weekly',remaining_fraction:0.65,reset_time:geminiWeeklyReset},
+    {id:'gemini-5h',window:'5h',remaining_fraction:0,reset_time:gemini5hReset},
+   ]},
+   {name:'Claude and GPT models',buckets:[
+    {id:'3p-weekly',window:'weekly',remaining_fraction:0.10,reset_time:geminiWeeklyReset},
+    {id:'3p-5h',window:'5h',remaining_fraction:0.50},
+   ]},
+  ]}},
+ });
+ recordAgyUsage(runtimeDir,parseAgyUsage(freshZero),{now,reserveRatio:0.2});
+ assert.equal(agyWeeklyReserveBlock(runtimeDir,{now,reserveRatio:0.2,model:'gemini-4-neon-high'}),null);
+ assert.equal(agyWeeklyReserveBlock(runtimeDir,{now,reserveRatio:0.2,model:'claude-opus-5-5-high'})?.group,'3p');
+ assert.equal(agyFiveHourExhaustedBlock(runtimeDir,{now,model:'gemini-4-neon-high'})?.recheckAt,Date.parse(gemini5hReset));
+ assert.equal(agyFiveHourExhaustedBlock(runtimeDir,{now,model:'claude-opus-5-5-high'}),null);
+ assert.equal(agyBlockedUntil(runtimeDir,'gemini-4-neon-high',now,0.2),Date.parse(gemini5hReset));
+
+ let ran=0;
+ const vetoed=await tryAgyFirst({enabled:true,exe:'agy.exe',runtimeDir,provider:'google-vertex',model:'gemini-4-neon',thinking:'high',prompt:'p',reserveRatio:0.2,now:()=>now,run:async()=>{ran++;return {status:'ok',text:'x'};}});
+ assert.equal(vetoed.status,'exhausted');
+ assert.equal(vetoed.recheckAt,Date.parse(gemini5hReset));
+ assert.equal(ran,0);
+
+ // resetAt을 알면 5분 TTL이 지나도 리셋 시각까지 차단을 유지하고, 리셋 시각이 지나면 해제한다.
+ assert.equal(agyFiveHourExhaustedBlock(runtimeDir,{now:now+AGY_USAGE_TTL_MS,model:'gemini-4-neon-high'})?.recheckAt,Date.parse(gemini5hReset));
+ assert.equal(agyFiveHourExhaustedBlock(runtimeDir,{now:Date.parse(gemini5hReset)+1,model:'gemini-4-neon-high'}),null);
+
+ // resetAt이 없는 5시간 0% 측정은 TTL(5분) 안에서만 Veto하고 TTL 이후 해제한다.
+ const noResetZero=JSON.stringify({
+  status:'SUCCESS',
+  command:{name:'usage',data:{groups:[
+   {name:'Gemini Models',buckets:[
+    {id:'gemini-weekly',window:'weekly',remaining_fraction:0.70,reset_time:geminiWeeklyReset},
+    {id:'gemini-5h',window:'5h',remaining_fraction:0},
+   ]},
+  ]}},
+ });
+ recordAgyUsage(runtimeDir,parseAgyUsage(noResetZero),{now,reserveRatio:0.2});
+ assert.equal(agyFiveHourExhaustedBlock(runtimeDir,{now:now+60_000,model:'gemini-4-neon-high'})?.recheckAt,now+AGY_RETRY_MS);
+ assert.equal(agyFiveHourExhaustedBlock(runtimeDir,{now:now+AGY_USAGE_TTL_MS,model:'gemini-4-neon-high'}),null);
+
+ // 구형 프로세스가 _weekly만 최신으로 덮어쓴 경우 checkedAt이 더 최근인 쪽을 읽는다.
+ const quotaPath=path.join(runtimeDir,'agy-quota.json');
+ const mixed=JSON.parse(fs.readFileSync(quotaPath,'utf8'));
+ mixed._weekly={remaining:0.12,fiveHourRemaining:0.8,resetAt:Date.parse(geminiWeeklyReset),checkedAt:now+10_000,reserveRatio:0.2,belowReserve:true,recheckAt:Date.parse(geminiWeeklyReset)};
+ fs.writeFileSync(quotaPath,JSON.stringify(mixed));
+ assert.equal(readAgyWeeklyQuota(runtimeDir,{now:now+10_000,reserveRatio:0.2,model:'gemini-4-neon-high'}).remaining,0.12);
+ assert.equal(agyWeeklyReserveBlock(runtimeDir,{now:now+10_000,reserveRatio:0.2,model:'gemini-4-neon-high'})?.remaining,0.12);
+});
+
+// 아래는 AGY 구독의 3p 묶음(Claude Opus·Sonnet 5.5)으로 먼저 보내는 길이다. /usage의 묶음 모양은 2026-12-11의 실제 출력과 같다(gemini와 3p에 주간·5시간 통이 하나씩).
+// 묶음 하나의 실측: weekly와 fiveHour는 [잔여, 리셋 시각]이고 없으면 null이다.
+const measuredGroup=(weekly,fiveHour)=>({weekly:weekly?{remaining:weekly[0],resetAt:weekly[1]??null}:null,fiveHour:fiveHour?{remaining:fiveHour[0],resetAt:fiveHour[1]??null}:null});
+const usageOf=({gemini,threeP})=>({groups:{...(gemini?{gemini:measuredGroup(...gemini)}:{}),...(threeP?{'3p':measuredGroup(...threeP)}:{})}});
+const NOW_3P=Date.parse('2026-12-11T03:00:00Z'),WEEKLY_RESET_3P=Date.parse('2026-12-17T13:33:03Z'),FIVE_HOUR_RESET_3P=Date.parse('2026-12-11T05:24:47Z');
+
+test('new delegated Opus or Sonnet 5.5 runs (including readOnly, mapping xhigh to high) on Anthropic become an AGY 3p model id',()=>{
+ const base={provider:'anthropic',model:'claude-opus-5-5',thinking:'high',taskId:'t1',cwd:'C:\\p'};
+ assert.equal(isAgy3pModel('claude-opus-5-5'),true);assert.equal(isAgy3pModel('claude-sonnet-5-5'),true);assert.equal(isAgy3pModel('claude-fable-5-2'),false);
+ assert.equal(agy3pModelId(base),'claude-opus-5-5-high');assert.equal(agy3pModelId({...base,readOnly:false,continuation:false}),'claude-opus-5-5-high');
+ assert.equal(agy3pModelId({...base,readOnly:true}),'claude-opus-5-5-high');
+ assert.equal(agy3pModelId({...base,thinking:'xhigh'}),'claude-opus-5-5-high','AGY CLI caps Opus 5.5 at high');
+ assert.equal(agy3pModelId({...base,model:'claude-sonnet-5-5',thinking:'xhigh',readOnly:true}),'claude-sonnet-5-5-high');
+ for(const model of ['claude-opus-5-5','claude-sonnet-5-5'])for(const thinking of ['low','medium','high'])assert.equal(agy3pModelId({...base,model,thinking}),`${model}-${thinking}`);
+ for(const change of [{taskId:undefined},{taskId:''},{cwd:undefined},{cwd:''},{continuation:true},
+  // max·off·minimal 및 Fable은 대상이 아니다.
+  {thinking:'max'},{thinking:'off'},{thinking:'minimal'},{thinking:undefined},
+  {model:'claude-fable-5-2'},{model:'anthropic/claude-opus-5-5'},{model:'claude/claude-opus-5-5'},{model:'claude-opus-5-5-high'},{model:'claude-opus-5.5'},{model:'CLAUDE-OPUS-5-5'},{model:'claude-opus-5-6'},{model:'claude-sonnet-4-6'},{model:'claude-haiku-5-5'},{model:'gemini-4-neon'},{model:undefined},
+  {provider:'github-copilot'},{provider:'google-vertex'},{provider:'claude'},{provider:undefined}])assert.equal(agy3pModelId({...base,...change}),null,`${Object.keys(change)}=${Object.values(change)}`);
+ assert.equal(agy3pModelId(),null);
+ assert.equal(agy3pReviewModelId({provider:'anthropic',model:'claude-opus-5-5',thinking:'xhigh'}),'claude-opus-5-5-high');
+ assert.equal(agy3pReviewModelId({provider:'anthropic',model:'claude-fable-5-2',thinking:'xhigh'}),null);
+ assert.equal(agy3pReviewModelId({provider:'google-vertex',model:'gemini-4-neon',thinking:'high'}),null);
+});
+
+test('the Gemini path does not change: tryAgyFirst still skips Anthropic models and is not held back by the 3p group',async t=>{
+ const runtimeDir=tempDir(t);let ran=0;
+ const run=async()=>{ran++;return {status:'ok',text:'답'};};
+ assert.equal(agyModelId('claude-opus-5-5','high'),null);assert.equal(agyModelId('claude-sonnet-5-5','low'),null);
+ for(const provider of ['anthropic','github-copilot','google-vertex'])assert.deepEqual(await tryAgyFirst({enabled:true,exe:'agy.exe',runtimeDir,provider,model:'claude-opus-5-5',thinking:'high',taskId:'t1',cwd:'C:\\p',prompt:'p',run}),{status:'skipped'},provider);
+ assert.equal(ran,0);
+ // 3p가 바닥이어도 Gemini는 간다. 위임 워커가 함께 넘기는 값(taskId, readOnly, continuation)은 읽지 않는다.
+ recordAgyUsage(runtimeDir,usageOf({gemini:[[0.9],[0.9]],threeP:[[0.01,WEEKLY_RESET_3P],[0,FIVE_HOUR_RESET_3P]]}),{now:NOW_3P,reserveRatio:0.2});
+ for(const extra of [{},{taskId:'t1',readOnly:true,continuation:true}])assert.equal((await tryAgyFirst({enabled:true,exe:'agy.exe',runtimeDir,provider:'google-vertex',model:'gemini-4-neon',thinking:'high',cwd:'C:\\p',prompt:'p',reserveRatio:0.2,now:()=>NOW_3P,run,...extra})).status,'ok');
+ assert.equal(ran,2);
+});
+
+test('AGY 3p runs only on a fresh /usage measurement of the 3p group: when there is none it measures once, and never runs blind',async t=>{
+ const base=runtimeDir=>({enabled:true,exe:'agy.exe',runtimeDir,provider:'anthropic',model:'claude-opus-5-5',thinking:'high',taskId:'t1',cwd:'C:\\p',prompt:'p',reserveRatio:0.05,now:()=>NOW_3P});
+ // 요금제에 3p 묶음이 없다: 한 번 재고, AGY를 띄우지 않고 넘긴다. 바로 뒤의 실행은 다시 재지도 않는다.
+ {
+  const runtimeDir=tempDir(t);let probes=0,ran=0;
+  const input={...base(runtimeDir),probe:async()=>{probes++;return {ok:true,usage:usageOf({gemini:[[0.9],[0.9]]})};},run:async()=>{ran++;return {status:'ok',text:'x'};}};
+  assert.deepEqual(agy3pUsageGate(runtimeDir,{now:NOW_3P}),{known:false});
+  const result=await tryAgy3pFirst(input);
+  assert.deepEqual([result.status,result.group,result.model],['usage_unknown','3p','claude-opus-5-5-high']);assert.match(result.message,/3p/);
+  assert.equal(probes,1);assert.equal(ran,0);
+  assert.equal((await tryAgy3pFirst(input)).status,'usage_unknown');assert.equal(probes,1,'not measured again within the interval');assert.equal(ran,0);
+  assert.equal(agyFallbackLabel(result),'AGY 사용량 미확인 · 기존 연결 사용');
+ }
+ // 조회가 실패하거나 던져도 같다.
+ for(const probe of [async()=>({ok:false,reason:'logged_out',message:'not logged in'}),async()=>{throw new Error('spawn failed');}]){
+  const runtimeDir=tempDir(t);let ran=0;
+  assert.equal((await tryAgy3pFirst({...base(runtimeDir),probe,run:async()=>{ran++;return {status:'ok',text:'x'};}})).status,'usage_unknown');assert.equal(ran,0);
+ }
+ // 주간만 있고 5시간이 없는 실측은 모르는 것이다. 방금 잰 것이라 다시 재지 않는다.
+ {
+  const runtimeDir=tempDir(t);let probes=0,ran=0;
+  recordAgyUsage(runtimeDir,usageOf({threeP:[[0.9,WEEKLY_RESET_3P],null]}),{now:NOW_3P,reserveRatio:0.05});
+  assert.deepEqual(agy3pUsageGate(runtimeDir,{now:NOW_3P,reserveRatio:0.05}),{known:false});
+  assert.equal((await tryAgy3pFirst({...base(runtimeDir),probe:async()=>{probes++;return {ok:false};},run:async()=>{ran++;return {status:'ok',text:'x'};}})).status,'usage_unknown');
+  assert.equal(probes,0);assert.equal(ran,0);
+ }
+ // 재 보니 3p가 넉넉하다: 그 자리에서 보낸다. 신선한 동안은 다시 재지 않고, TTL이 지나면 보내기 전에 다시 잰다.
+ {
+  const runtimeDir=tempDir(t),calls=[];let probes=0;
+  const input={...base(runtimeDir),timeoutMs:1000,probe:async()=>{probes++;return {ok:true,usage:usageOf({gemini:[[0.28],[0.95]],threeP:[[0.94,WEEKLY_RESET_3P],[0.97,FIVE_HOUR_RESET_3P]]})};},run:async given=>{calls.push(given);return {status:'ok',text:'답',usage};}};
+  assert.deepEqual(await tryAgy3pFirst(input),{status:'ok',text:'답',usage,model:'claude-opus-5-5-high'});assert.equal(probes,1);
+  assert.deepEqual([calls[0].exe,calls[0].model,calls[0].prompt,calls[0].cwd,calls[0].timeoutMs],['agy.exe','claude-opus-5-5-high','p','C:\\p',1000]);
+  assert.deepEqual(agy3pUsageGate(runtimeDir,{now:NOW_3P+AGY_USAGE_TTL_MS-1,reserveRatio:0.05}),{known:true,block:null});
+  assert.deepEqual(agy3pUsageGate(runtimeDir,{now:NOW_3P+AGY_USAGE_TTL_MS,reserveRatio:0.05}),{known:false});
+  assert.equal((await tryAgy3pFirst({...input,now:()=>NOW_3P+AGY_USAGE_TTL_MS-1})).status,'ok');assert.equal(probes,1);
+  assert.equal((await tryAgy3pFirst({...input,now:()=>NOW_3P+AGY_USAGE_TTL_MS})).status,'ok');assert.equal(probes,2);assert.equal(calls.length,3);
+ }
+ // 낡은 실측을 다시 재지 못하면 보내지 않는다.
+ {
+  const runtimeDir=tempDir(t);let probes=0,ran=0;
+  recordAgyUsage(runtimeDir,usageOf({threeP:[[0.9,WEEKLY_RESET_3P],[0.9,FIVE_HOUR_RESET_3P]]}),{now:NOW_3P,reserveRatio:0.05});
+  const result=await tryAgy3pFirst({...base(runtimeDir),now:()=>NOW_3P+AGY_USAGE_TTL_MS,probe:async()=>{probes++;return {ok:false,reason:'timeout'};},run:async()=>{ran++;return {status:'ok',text:'x'};}});
+  assert.equal(result.status,'usage_unknown');assert.equal(probes,1);assert.equal(ran,0);
+ }
+ // 사전 /usage 실측 대기 중에 취소되면 run을 부르지 않고 즉시 실패(취소)로 끝낸다.
+ {
+  const runtimeDir=tempDir(t),controller=new AbortController();let ran=0;
+  const result=await tryAgy3pFirst({...base(runtimeDir),signal:controller.signal,probe:async()=>{controller.abort();return {ok:true,usage:usageOf({threeP:[[0.9,WEEKLY_RESET_3P],[0.9,FIVE_HOUR_RESET_3P]]})};},run:async()=>{ran++;return {status:'ok',text:'x'};}});
+  assert.deepEqual(result,{status:'failed',model:'claude-opus-5-5-high',message:'취소했습니다.'});assert.equal(ran,0);
+ }
+});
+
+test('AGY 3p is held back by its own weekly reserve and five-hour floor, and not by the Gemini group',async t=>{
+ const attempt=async(groups,extra={})=>{
+  const runtimeDir=tempDir(t);let ran=0,probes=0;
+  recordAgyUsage(runtimeDir,usageOf(groups),{now:NOW_3P,reserveRatio:0.05});
+  const result=await tryAgy3pFirst({enabled:true,exe:'agy.exe',runtimeDir,provider:'anthropic',model:'claude-sonnet-5-5',thinking:'medium',taskId:'t1',cwd:'C:\\p',prompt:'p',reserveRatio:0.05,now:()=>NOW_3P,probe:async()=>{probes++;return {ok:false};},run:async()=>{ran++;return {status:'ok',text:'답'};},...extra});
+  return {result,ran,probes,runtimeDir};
+ };
+ const model='claude-sonnet-5-5-medium';
+ // 주간 잔여가 예비율 미만이면 주간 리셋까지 넘긴다. 예비율과 같으면 보낸다.
+ const weekly=await attempt({threeP:[[0.04,WEEKLY_RESET_3P],[0.9,FIVE_HOUR_RESET_3P]]});
+ assert.deepEqual(weekly.result,{status:'reserve_low',group:'3p',remaining:0.04,recheckAt:WEEKLY_RESET_3P,model});assert.equal(weekly.ran,0);assert.equal(weekly.probes,0);
+ assert.equal(agyFailureHead(weekly.result),'AGY 주간 잔여 4%');assert.match(agyFallbackLabel(weekly.result),/^AGY 주간 잔여 4% · 기존 연결 사용 · .+에 다시 확인$/);
+ assert.equal((await attempt({threeP:[[0.05,WEEKLY_RESET_3P],[0.9,FIVE_HOUR_RESET_3P]]})).result.status,'ok');
+ // 5시간 잔여가 바닥(10%) 미만이면 주간과 다른 이름으로 넘긴다. 바닥과 같으면 보낸다.
+ const low=await attempt({threeP:[[0.9,WEEKLY_RESET_3P],[0.06,FIVE_HOUR_RESET_3P]]});
+ assert.deepEqual(low.result,{status:'five_hour_low',group:'3p',remaining:0.06,recheckAt:FIVE_HOUR_RESET_3P,model});assert.equal(low.ran,0);assert.equal(low.probes,0);
+ assert.equal(agyFailureHead(low.result),'AGY 5시간 잔여 6%');assert.match(agyFallbackLabel(low.result),/^AGY 5시간 잔여 6% · 기존 연결 사용 · .+에 다시 확인$/);
+ assert.equal((await attempt({threeP:[[0.9],[0.09]]})).result.recheckAt,NOW_3P+AGY_USAGE_TTL_MS,'without a reset time the next measurement decides');
+ assert.equal(AGY_3P_FIVE_HOUR_FLOOR,0.1);assert.equal((await attempt({threeP:[[0.9],[AGY_3P_FIVE_HOUR_FLOOR]]})).result.status,'ok');
+ assert.equal((await attempt({threeP:[[0.9],[0.06]]},{fiveHourFloor:0.05})).result.status,'ok');
+ // 5시간 0%는 소진이다.
+ const zero=await attempt({threeP:[[0.9,WEEKLY_RESET_3P],[0,FIVE_HOUR_RESET_3P]]});
+ assert.deepEqual(zero.result,{status:'exhausted',group:'3p',recheckAt:FIVE_HOUR_RESET_3P,model});assert.equal(zero.ran,0);
+ assert.deepEqual((await attempt({threeP:[[0.9],[0]]})).result,{status:'exhausted',group:'3p',recheckAt:NOW_3P+AGY_RETRY_MS,model});
+ // 리셋 시각이 지났다고 적힌 0%도 띄우지 않는다.
+ const stale=await attempt({threeP:[[0.9],[0,NOW_3P-1]]});
+ assert.deepEqual(stale.result,{status:'five_hour_low',group:'3p',remaining:0,recheckAt:NOW_3P+AGY_USAGE_TTL_MS,model});assert.equal(stale.ran,0);assert.equal(agyFailureHead(stale.result),'AGY 5시간 잔여 0%');
+ // 주간과 5시간이 함께 낮으면 주간을 먼저 알린다.
+ assert.equal((await attempt({threeP:[[0.01,WEEKLY_RESET_3P],[0,FIVE_HOUR_RESET_3P]]})).result.status,'reserve_low');
+ // 예비율이 0이어도 주간 0%는 소진으로 막는다.
+ const weeklyZero=await attempt({threeP:[[0,WEEKLY_RESET_3P],[0.8,FIVE_HOUR_RESET_3P]]},{reserveRatio:0});
+ assert.deepEqual(weeklyZero.result,{status:'exhausted',group:'3p',recheckAt:WEEKLY_RESET_3P,model});assert.equal(weeklyZero.ran,0);
+ // Gemini 묶음이 바닥이어도 3p는 간다. 같은 기록에서 Gemini 모델은 막힌다.
+ const geminiOut=await attempt({gemini:[[0.01,WEEKLY_RESET_3P],[0,FIVE_HOUR_RESET_3P]],threeP:[[0.9,WEEKLY_RESET_3P],[0.9,FIVE_HOUR_RESET_3P]]});
+ assert.equal(geminiOut.result.status,'ok');assert.equal(geminiOut.ran,1);
+ assert.equal(agyWeeklyReserveBlock(geminiOut.runtimeDir,{now:NOW_3P,reserveRatio:0.05,model:'gemini-4-neon-high'})?.group,'gemini');
+ // 사유 한마디: 잔여를 모르면 이름만, 다른 사유는 잔여가 실려 와도 그 사유대로.
+ assert.equal(agyFailureHead({status:'five_hour_low'}),'AGY 5시간 한도 부족');assert.equal(agyFailureHead({status:'reserve_low'}),'AGY 주간 예비 한도 미만');
+ assert.equal(agyFailureHead({status:'exhausted',remaining:0.5}),'AGY 한도 소진');assert.equal(agyFailureHead({status:'usage_unknown'}),'AGY 사용량 미확인');assert.equal(agyFailureHead({status:'something-new'}),'AGY 오류');
+});
+
+test('AGY 3p refuses to run without a run function, skips what is not its target without measuring, and remembers an exhausted model like Gemini',async t=>{
+ const runtimeDir=tempDir(t);let clock=NOW_3P,probes=0,ran=0,next={status:'ok',text:'답'};
+ const base={enabled:true,exe:'agy.exe',runtimeDir,provider:'anthropic',model:'claude-opus-5-5',thinking:'high',taskId:'t1',cwd:'C:\\p',prompt:'p',reserveRatio:0.05,now:()=>clock,
+  probe:async()=>{probes++;return {ok:true,usage:usageOf({threeP:[[0.9,WEEKLY_RESET_3P],[0.9,FIVE_HOUR_RESET_3P]]})};},run:async()=>{ran++;return {...next};}};
+ for(const change of [{enabled:false},{model:'claude-fable-5-2'},{thinking:'max'},{continuation:true},{taskId:undefined},{cwd:undefined},{provider:'github-copilot'}])assert.deepEqual(await tryAgy3pFirst({...base,...change}),{status:'skipped'},`${Object.keys(change)}=${Object.values(change)}`);
+ assert.equal(probes,0);assert.equal(ran,0);
+ // run을 받지 못하면 runAgyTurn(agy --print, 명령 허가를 묻지 않는다)으로 내려가지 않고 실패로 돌려준다.
+ const {run,...withoutRun}=base;
+ const unsafe=await tryAgy3pFirst(withoutRun);
+ assert.deepEqual([unsafe.status,unsafe.model],['failed','claude-opus-5-5-high']);assert.match(unsafe.message,/run/);
+ assert.equal((await tryAgy3pFirst({...base,run:'runAgyTurn'})).status,'failed');
+ assert.deepEqual(await tryAgy3pFirst({...base,exe:null}),{status:'missing',model:'claude-opus-5-5-high',message:'실행 파일을 찾지 못했습니다.'});
+ assert.equal(probes,0);assert.equal(ran,0);
+ // 실행이 한도 소진으로 끝나면 그 모델을 5분 건너뛰고(수준이 달라도), 답을 받으면 잊는다.
+ next={status:'exhausted',message:EXHAUSTED_TEXT};
+ const first=await tryAgy3pFirst(base);assert.equal(first.status,'exhausted');assert.equal(first.recheckAt,clock+AGY_RETRY_MS);assert.equal(ran,1);assert.equal(probes,1);
+ assert.deepEqual(await tryAgy3pFirst({...base,thinking:'low'}),{status:'exhausted',model:'claude-opus-5-5-low',recheckAt:clock+AGY_RETRY_MS});assert.equal(ran,1);
+ next={status:'ok',text:'답'};
+ assert.equal((await tryAgy3pFirst({...base,model:'claude-sonnet-5-5'})).status,'ok');assert.equal(ran,2);
+ clock+=AGY_RETRY_MS+1;
+ assert.equal((await tryAgy3pFirst(base)).status,'ok');assert.equal(ran,3);assert.equal(probes,2,'the measurement had gone stale and was taken again');
+ assert.equal(agyBlockedUntil(runtimeDir,'claude-opus-5-5-high',clock,0.05),null);
+ assert.deepEqual(await tryAgy3pFirst({...base,run:()=>{throw new Error('boom');}}),{status:'failed',model:'claude-opus-5-5-high',message:'boom'});
+
+ // 단발 검토용 tryAgy3pReview는 run 필수, xhigh->high 매핑, enabled/exe/3p 게이트·소진 기억을 모두 지킨다.
+ const reviewDir=tempDir(t),reviewCalls=[];let reviewClock=NOW_3P,reviewNext={status:'ok',text:'결론: 이상 없음',usage};
+ const reviewBase={enabled:true,exe:'agy.exe',runtimeDir:reviewDir,provider:'anthropic',model:'claude-opus-5-5',thinking:'xhigh',prompt:'검토',reserveRatio:0.05,now:()=>reviewClock,probe:async()=>({ok:false,reason:'failed'}),run:async input=>{reviewCalls.push(input);return {...reviewNext};}};
+ assert.deepEqual(await tryAgy3pReview({...reviewBase,enabled:false}),{status:'skipped'});
+ assert.deepEqual(await tryAgy3pReview({...reviewBase,model:'claude-fable-5-2'}),{status:'skipped'});
+ assert.equal((await tryAgy3pReview({...reviewBase,run:undefined})).status,'failed','must refuse to run without an explicit runner');
+ assert.equal((await tryAgy3pReview({...reviewBase,exe:null})).status,'missing');
+ assert.equal((await tryAgy3pReview(reviewBase)).status,'usage_unknown');
+ recordAgyUsage(reviewDir,usageOf({threeP:[[0.04,WEEKLY_RESET_3P],[0.9,FIVE_HOUR_RESET_3P]]}),{now:reviewClock,reserveRatio:0.05});
+ assert.equal((await tryAgy3pReview(reviewBase)).status,'reserve_low');
+ recordAgyUsage(reviewDir,usageOf({threeP:[[0.9,WEEKLY_RESET_3P],[0.05,FIVE_HOUR_RESET_3P]]}),{now:reviewClock,reserveRatio:0.05});
+ assert.equal((await tryAgy3pReview(reviewBase)).status,'five_hour_low');
+ recordAgyUsage(reviewDir,usageOf({threeP:[[0.9,WEEKLY_RESET_3P],[0.9,FIVE_HOUR_RESET_3P]]}),{now:reviewClock,reserveRatio:0.05});
+ const reviewOk=await tryAgy3pReview(reviewBase);
+ assert.equal(reviewOk.status,'ok');assert.equal(reviewOk.model,'claude-opus-5-5-high');assert.equal(reviewOk.thinking,'high');assert.equal(reviewCalls[0].model,'claude-opus-5-5-high');
+ reviewNext={status:'exhausted',message:EXHAUSTED_TEXT};
+ const reviewEx=await tryAgy3pReview(reviewBase);
+ assert.equal(reviewEx.status,'exhausted');assert.equal(reviewEx.recheckAt,reviewClock+AGY_RETRY_MS);
+ const callsBefore=reviewCalls.length;
+ assert.equal((await tryAgy3pReview({...reviewBase,thinking:'medium'})).status,'exhausted');assert.equal(reviewCalls.length,callsBefore);
+});
+
+test('a usage refresh aimed at the 3p group measures even when the Gemini group is fresh, without measuring a plan that has no 3p group on every call',async t=>{
+ const runtimeDir=tempDir(t),geminiOnly=usageOf({gemini:[[0.9],[0.9]]});let clock=NOW_3P,probes=0;
+ recordAgyUsage(runtimeDir,geminiOnly,{now:NOW_3P,reserveRatio:0.2});
+ const refresh=options=>refreshAgyUsageInBackground({exe:'agy.exe',runtimeDir,reserveRatio:0.2,now:()=>clock,probe:async()=>{probes++;return {ok:true,usage:geminiOnly};},...options});
+ // 묶음을 짚지 않으면 전과 같다: Gemini가 신선하니 재지 않는다.
+ assert.equal(refresh({}),null);assert.equal(refresh({group:'gemini'}),null);assert.equal(probes,0);
+ await refresh({group:'3p'});assert.equal(probes,1);
+ // 재어도 3p 기록이 생기지 않는 요금제: 간격 안에서는 다시 재지 않고, force는 간격을 넘는다.
+ assert.equal(readAgyWeeklyQuota(runtimeDir,{now:clock,group:'3p'}).known,false);
+ clock=NOW_3P+10_000;assert.equal(refresh({group:'3p'}),null);assert.equal(probes,1);
+ await refresh({group:'3p',force:true});assert.equal(probes,2);
+ clock+=AGY_USAGE_TTL_MS-1;assert.equal(refresh({group:'3p'}),null);assert.equal(probes,2);
+ clock+=1;await refresh({group:'3p'});assert.equal(probes,3);
+ // 3p가 기록되는 요금제는 신선한 동안 짚어 물어도 재지 않는다.
+ const withThreeP=tempDir(t);let measured=0;
+ const refreshThreeP=options=>refreshAgyUsageInBackground({exe:'agy.exe',runtimeDir:withThreeP,reserveRatio:0.05,now:()=>NOW_3P,probe:async()=>{measured++;return {ok:true,usage:usageOf({gemini:[[0.9],[0.9]],threeP:[[0.92],[1]]})};},...options});
+ await refreshThreeP({group:'3p'});assert.equal(measured,1);assert.equal(readAgyWeeklyQuota(withThreeP,{now:NOW_3P,group:'3p'}).remaining,0.92);
+ assert.equal(refreshThreeP({group:'3p'}),null);assert.equal(refreshThreeP({}),null);assert.equal(measured,1);
+ // 묶음을 짚지 않은 조회는 전처럼 간격으로 거르지 않는다: 기록이 하나도 없으면 부를 때마다 잰다.
+ const empty=tempDir(t);let failed=0;
+ const refreshEmpty=()=>refreshAgyUsageInBackground({exe:'agy.exe',runtimeDir:empty,now:()=>NOW_3P,probe:async()=>{failed++;return {ok:false,reason:'logged_out'};}});
+ await refreshEmpty();await refreshEmpty();assert.equal(failed,2);
+ // ensureAgyUsage는 재는 것이 끝나기를 기다려 그 묶음의 상태를 돌려준다. 조회 시간 제한은 위임 실행이 기다릴 만큼만 둔다.
+ const waited=tempDir(t),given=[];
+ const state=await ensureAgyUsage({exe:'agy.exe',runtimeDir:waited,group:'3p',reserveRatio:0.05,now:()=>NOW_3P,probe:async input=>{given.push(input);return {ok:true,usage:usageOf({threeP:[[0.5,WEEKLY_RESET_3P],[0.4,FIVE_HOUR_RESET_3P]]})};}});
+ assert.deepEqual([state.known,state.group,state.remaining,state.fiveHourRemaining,state.stale,state.blocked],[true,'3p',0.5,0.4,false,false]);
+ assert.deepEqual([given.length,given[0].exe,given[0].timeoutMs],[1,'agy.exe',AGY_USAGE_WAIT_MS]);assert.equal(AGY_USAGE_WAIT_MS,30_000);
+ assert.equal((await ensureAgyUsage({exe:null,runtimeDir:tempDir(t),group:'3p',probe:async()=>{throw new Error('must not run');}})).known,false);
 });

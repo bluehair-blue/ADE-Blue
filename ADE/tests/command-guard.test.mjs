@@ -59,6 +59,13 @@ const ALLOW=[
  'find node_modules -name "*.map" -delete',
  'find "$env:TEMP\\x" -type f -exec rm {} \\;',
  '$x=Get-Date',
+ 'Remove-Item "Env:TEST_VAR"',
+ 'Remove-Item Env:ANTHROPIC_*',
+ 'Remove-Item "Env:$name"',
+ 'Remove-Item -Recurse Env:TEST_*',
+ 'ri Variable:foo*',
+ 'del Alias:curl',
+ 'Remove-Item Microsoft.PowerShell.Core\\Environment::TEST_*',
 ];
 
 const HANDOFF=[
@@ -255,4 +262,13 @@ test('CLI --check prints the verdict',()=>{
  const result=spawnSync(process.execPath,[guard,'--check','git reset --hard','--cwd',here],{encoding:'utf8'});
  assert.equal(result.status,0);
  assert.equal(JSON.parse(result.stdout).rule,'Git 이력 삭제');
+});
+
+test('mixing a PowerShell memory drive with a real file still blocks the file',()=>{
+ const mixed=evaluate('Remove-Item Env:FOO, realfile.txt',everythingExists);
+ assert.equal(mixed.decision,'rewrite');
+ assert.equal(mixed.rule,'파일 삭제');
+ const mixedRec=evaluate('Remove-Item -Recurse Env:FOO, realdir',everythingExists);
+ assert.equal(mixedRec.decision,'handoff');
+ assert.equal(mixedRec.rule,'폴더 삭제');
 });

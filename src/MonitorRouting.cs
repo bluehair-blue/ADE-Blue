@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Net.Http;
+using System.Text;
 using System.Text.Json;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
@@ -55,13 +56,82 @@ sealed partial class AgentMonitor
         }
         throw new IOException("요청한 화면의 로드를 확인할 수 없습니다.");
     }
-    void Display(){
-        message.Visible=false;browser.Visible=true;browser.BringToFront();browser.Focus();notice.Visible=false;
+    void Display(bool focusBrowser=true){
+        message.Visible=false;browser.Visible=true;browser.BringToFront();
+        if(focusBrowser)browser.Focus();
+        notice.Visible=false;
     }
     internal async Task RouteAsync(MonitorRequest request){
         var project=request.ProjectId;var id=request.SessionId;
-        if(request.TargetType is not ("monitor" or "pi" or "session"))throw new InvalidDataException("지원하지 않는 화면 요청입니다.");
+        if(request.TargetType is not ("monitor" or "pi" or "pi-resume" or "session"))throw new InvalidDataException("지원하지 않는 화면 요청입니다.");
         if(request.TargetType is "monitor" or "pi" && id!=null)throw new InvalidDataException("세션 열기를 선택하세요.");
+        if(request.TargetType=="pi-resume"){
+            if(project is null&&string.IsNullOrWhiteSpace(id))throw new InvalidDataException("프로젝트 또는 세션을 선택하세요.");
+            var integration=AdeIntegration.Read(root)??throw new InvalidDataException("ADE 연결 설정을 확인하세요.");
+            var resumeTarget=integration.Target();
+            if(project is not null&&integration.Project is not null&&integration.Project!=project)throw new InvalidDataException("Pi 실행 프로젝트를 확인하세요.");
+            var effectiveProject=project??integration.Project;
+            using(var check=new HttpClient{Timeout=TimeSpan.FromSeconds(5)}){
+                await EnsureService(check,resumeTarget);
+                var health=await Read(check,resumeTarget.Address+"/api/health");
+                if(!health.TryGetProperty("piResumeFresh",out var cap)||cap.ValueKind!=JsonValueKind.Number||cap.GetInt32()<1)
+                    throw new InvalidOperationException("실행 중인 ADE 서버가 이전 버전입니다. ADE 서버를 재시작한 뒤 다시 시도하세요.");
+            }
+            await EnsureBrowserAsync();
+            currentAddress=resumeTarget.Address;
+            if(loadedUiRevision=="")loadedUiRevision=MonitorTarget.UiRevision(resumeTarget.ServerRoot);
+            WatchUi(resumeTarget.ServerRoot);
+            Display(focusBrowser:false);
+
+            // ADE 서버가 띄우는 Windows Terminal이 전경 포커스를 받을 수 있게 허용한다.
+            Native.AllowSetForegroundWindow(-1);
+
+            var payload=new Dictionary<string,object?>{["layout"]="tab"};
+            if(effectiveProject is not null)payload["projectId"]=effectiveProject;
+            if(!string.IsNullOrWhiteSpace(id))payload["threadId"]=id;
+            if(project is not null)payload["onMissing"]="fresh";
+
+            JsonElement resumed;
+            using(var resumeHttp=new HttpClient{Timeout=TimeSpan.FromSeconds(55)})
+            using(var content=new StringContent(JsonSerializer.Serialize(payload),Encoding.UTF8,"application/json")){
+                HttpResponseMessage response;
+                try{response=await resumeHttp.PostAsync(resumeTarget.Address+"/api/pi/resume",content);}
+                catch(TaskCanceledException){
+                    throw new TimeoutException("Pi 콘솔 열기 응답 대기 시간이 지났습니다. 중복 실행하지 말고 Windows Terminal 창을 확인하세요.");
+                }
+                using(response){
+                    var body=await response.Content.ReadAsStringAsync();
+                    if(!response.IsSuccessStatusCode){
+                        string? detail=null;
+                        try{using var errDoc=JsonDocument.Parse(body);detail=Field(errDoc.RootElement,"error");}catch{}
+                        throw new InvalidOperationException(string.IsNullOrWhiteSpace(detail)?$"Pi 콘솔 열기 실패 ({(int)response.StatusCode})":detail);
+                    }
+                    using var okDoc=JsonDocument.Parse(body);
+                    resumed=okDoc.RootElement.Clone();
+                }
+            }
+
+            var resolvedProject=Field(resumed,"projectId")??project;
+            var convKey=Field(resumed,"conversationKey");
+            var surfaceId=resumed.TryGetProperty("surface",out var surf)&&surf.ValueKind==JsonValueKind.Object?Field(surf,"id"):null;
+            var freshSession=resumed.TryGetProperty("freshSession",out var freshProp)&&freshProp.ValueKind==JsonValueKind.True;
+            var resumeMessage=Field(resumed,"message");
+
+            var query=new List<string>();
+            if(!string.IsNullOrWhiteSpace(surfaceId))query.Add("surface="+Uri.EscapeDataString(surfaceId));
+            query.Add("follow=pi");
+            if(!string.IsNullOrWhiteSpace(resolvedProject))query.Add("project="+Uri.EscapeDataString(resolvedProject));
+            if(!string.IsNullOrWhiteSpace(convKey))query.Add("session="+Uri.EscapeDataString(convKey));
+            var resumeUrl=new Uri(resumeTarget.Address+"/monitor.html?"+string.Join("&",query));
+
+            pendingPiSurface=false;
+            routedToTarget=true;
+            if(browser.Source?.AbsoluteUri==resumeUrl.AbsoluteUri)browser.Reload();
+            else browser.Source=resumeUrl;
+            Text="ADE Next · 관제";
+            if(freshSession&&!string.IsNullOrWhiteSpace(resumeMessage))ShowNotice(resumeMessage);
+            return;
+        }
         if(request.TargetType=="pi" || request.TargetType=="monitor" && project==null){
             // 관제 화면이 이미 떠 있으면 연결 새로 고침은 서버를 확인하지 않는다(쉬는 서버를 주기 확인이 깨우지 않게).
             // 사용자가 열어 달라고 한 때에는 멈춘 서버부터 켜고, 떠 있던 화면은 새 서버에서 다시 읽는다.

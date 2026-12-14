@@ -12,6 +12,25 @@ import {fileURLToPath} from 'node:url';
 import {loadEnvFile,envFiles} from './env-file.mjs';
 
 const OK='✔',BAD='✖',WARN='!';
+const GIB=1024**3;
+export const DISK_MIN_FREE_BYTES=1*GIB;
+export const DISK_WARN_FREE_BYTES=5*GIB;
+
+export function checkDiskFreeSpace(targetDir,{statfs=fs.statfsSync}={}){
+ let dir=path.resolve(targetDir);
+ while(!fs.existsSync(dir)){const parent=path.dirname(dir);if(parent===dir)break;dir=parent;}
+ try{
+  const info=statfs(dir);
+  const freeBytes=Number(info.bavail)*Number(info.bsize);
+  if(!Number.isFinite(freeBytes)||freeBytes<0)return {status:WARN,detail:`${dir}: 여유 용량을 확인하지 못함`};
+  const gib=(freeBytes/GIB).toFixed(1);
+  if(freeBytes<DISK_MIN_FREE_BYTES)return {status:BAD,freeBytes,detail:`${dir} 여유 ${gib} GiB (1 GiB 미만)`,fix:'디스크 공간을 비운 뒤 실행하세요. 오래된 기록은 scripts/Compact-RequestRecords.mjs로 줄일 수 있습니다.'};
+  if(freeBytes<DISK_WARN_FREE_BYTES)return {status:WARN,freeBytes,detail:`${dir} 여유 ${gib} GiB (5 GiB 미만)`,fix:'여유 공간이 적습니다. 불필요한 임시·백업 파일을 정리하세요.'};
+  return {status:OK,freeBytes,detail:`${dir} 여유 ${gib} GiB`};
+ }catch(error){
+  return {status:WARN,detail:`${dir}: 여유 용량 확인 실패 (${error.message})`};
+ }
+}
 const run=(command,args)=>{const result=spawnSync(command,args,{encoding:'utf8',windowsHide:true,timeout:15000});return {ok:result.status===0,out:`${result.stdout??''}${result.stderr??''}`.trim()};};
 const firstLine=text=>String(text).split(/\r?\n/).find(Boolean)??'';
 
@@ -65,6 +84,8 @@ export async function collect({live=false}={}){
  add(OK,'.env',loadedEnv.files.length?`${loadedEnv.files.join(', ')}에서 ${loadedEnv.loaded.length}개 이름을 읽음`:`없음(찾은 자리: ${envFiles().join(', ')||'없음'})`);
  try{fs.mkdirSync(settings.runtimeDir,{recursive:true});const probe=path.join(settings.runtimeDir,`.doctor-${process.pid}`);fs.writeFileSync(probe,'');fs.rmSync(probe);add(OK,'런타임 폴더',settings.runtimeDir+' (쓰기 가능)');}
  catch(error){add(BAD,'런타임 폴더',`${settings.runtimeDir}: ${error.message}`,'settings.json의 runtimeDir를 쓸 수 있는 폴더로 바꾸세요.');}
+ const disk=checkDiskFreeSpace(settings.runtimeDir);
+ add(disk.status,'디스크 여유 용량',disk.detail,disk.fix);
  const port=await portState(settings.port);
  add(port.state==='busy'?BAD:OK,'포트',`${settings.port}: ${port.state==='ade'?`ADE ${port.version}이 켜져 있음`:port.state==='free'?'비어 있음':'다른 프로그램이 쓰고 있음'}`,port.state==='busy'?'settings.json의 port를 다른 번호로 바꾸세요.':undefined);
  const projects=settings.projects,folders=[projects.workspaceRoot,...projects.roots.map(root=>root.path),...projects.paths].filter(Boolean);

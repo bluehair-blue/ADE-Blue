@@ -304,6 +304,19 @@ export function acquireCliMainPolicy(session, { trace } = {}) {
       trace?.('cli_policy.exceeds_threshold_missing', {}, 'warn');
     }
 
+    const hasIsRetryableError = typeof session?._isRetryableError === 'function';
+    const ownIsRetryableError = hasIsRetryableError && Object.hasOwn(session, '_isRetryableError');
+    const originalIsRetryableError = hasIsRetryableError ? session._isRetryableError : null;
+    let wrappedIsRetryableError = null;
+    if (hasIsRetryableError) {
+      wrappedIsRetryableError = message => {
+        // CLI 하네스 턴의 실패는 CLI 래퍼 자체가 폴백·재개 복구를 맡으므로 Pi 자동 재시도를 돌리지 않는다.
+        if (isCliProduced(message)) return false;
+        return originalIsRetryableError.call(session, message);
+      };
+      session._isRetryableError = wrappedIsRetryableError;
+    }
+
     const resetAll = reason => {
       for (const wrapper of wrappers) {
         try { wrapper.onReset?.(reason); } catch {}
@@ -334,6 +347,10 @@ export function acquireCliMainPolicy(session, { trace } = {}) {
         if (hasExceedsThreshold && session._exceedsCompactionThreshold === wrappedExceedsThreshold) {
           if (ownExceedsThreshold) session._exceedsCompactionThreshold = originalExceedsThreshold;
           else delete session._exceedsCompactionThreshold;
+        }
+        if (hasIsRetryableError && session._isRetryableError === wrappedIsRetryableError) {
+          if (ownIsRetryableError) session._isRetryableError = originalIsRetryableError;
+          else delete session._isRetryableError;
         }
         try { unsubscribe?.(); } catch {}
         policyBySession.delete(session);

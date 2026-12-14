@@ -2,7 +2,7 @@
 // 모든 셸 명령 권한 요청은 command-guard.mjs로 검사해 금지 명령만 자동 거절하고 안전 작업은 자동 승인한다.
 import { spawn } from 'node:child_process';
 import readline from 'node:readline';
-import { agyEnvironment } from './agy-cli.mjs';
+import { agyEnvironment, clearStaleAgyAuthState } from './agy-cli.mjs';
 import { evaluate as evaluateCommand } from './command-guard.mjs';
 
 const EXHAUSTED = /RESOURCE_EXHAUSTED|ResourceExhausted/i;
@@ -17,16 +17,46 @@ export function classifyAcpError(error) {
   return 'failed';
 }
 
+const ACP_READ_ONLY_KINDS = new Set(['read', 'search', 'fetch']);
+const ACP_READ_ONLY_TOOLS = /^(?:read_file|view_file|grep_search|find_by_name|list_dir|search_web|read_url_content|get_file_outline|view_file_outline|view_code_item)$/i;
+
 /**
  * ACP session/request_permission 요청을 판정한다.
- * run_command(또는 kind==='execute')는 command-guard.mjs로 검사해 금지 명령이면 거절하고, 나머지는 자동 승인한다.
+ * readOnly=true이면 셸 명령과 비-읽기 도구를 모두 기본 거절(default-deny)하고 명시적 읽기 도구만 허용한다.
+ * 일반 모드에서는 run_command(또는 kind==='execute')를 command-guard.mjs로 검사해 금지 명령만 거절하고 나머지는 자동 승인한다.
  */
-export function evaluateAcpPermission(params, { cwd, evaluate = evaluateCommand } = {}) {
+export function evaluateAcpPermission(params, { cwd, evaluate = evaluateCommand, readOnly = false } = {}) {
   const options = Array.isArray(params?.options) ? params.options : [];
   const allowOption = options.find(o => o.kind === 'allow_once' || /^allow$/i.test(o.optionId || o.name || '')) ?? options[0];
   const denyOption = options.find(o => o.kind === 'reject_once' || /^deny$/i.test(o.optionId || o.name || ''));
   const toolCall = params?.toolCall ?? {};
   const isCommand = toolCall.name === 'run_command' || toolCall.kind === 'execute';
+  if (readOnly) {
+    if (isCommand) {
+      const cmd = toolCall.args?.CommandLine ?? toolCall.rawInput?.CommandLine ?? toolCall.args?.command ?? toolCall.rawInput?.command ?? '';
+      return {
+        allow: false,
+        optionId: denyOption?.optionId ?? null,
+        command: typeof cmd === 'string' && cmd.trim() ? cmd : null,
+        verdict: { decision: 'deny', rule: 'read_only', message: '읽기 전용 작업에서는 셸 명령을 실행할 수 없습니다.' },
+      };
+    }
+    const isReadTool = ACP_READ_ONLY_KINDS.has(toolCall.kind) || ACP_READ_ONLY_TOOLS.test(String(toolCall.name || ''));
+    if (!isReadTool) {
+      return {
+        allow: false,
+        optionId: denyOption?.optionId ?? null,
+        command: null,
+        verdict: { decision: 'deny', rule: 'read_only', message: `읽기 전용 작업에서는 허용되지 않는 도구입니다: ${toolCall.name || toolCall.kind || 'unknown'}` },
+      };
+    }
+    return {
+      allow: !!allowOption,
+      optionId: allowOption?.optionId ?? null,
+      command: null,
+      verdict: { decision: 'allow' },
+    };
+  }
   if (isCommand) {
     const cmd = toolCall.args?.CommandLine ?? toolCall.rawInput?.CommandLine ?? toolCall.args?.command ?? toolCall.rawInput?.command ?? '';
     if (typeof cmd === 'string' && cmd.trim()) {
@@ -66,6 +96,7 @@ export function createAgyAcpClient({
   onGuardBlock = () => {},
   onStderr = () => {},
   evaluate = evaluateCommand,
+  readOnly = false,
   spawnImpl = spawn,
   requestTimeoutMs = 60_000,
   exitWaitMs = 5_000,
@@ -81,6 +112,7 @@ export function createAgyAcpClient({
   let currentThinking = null;
   let currentMode = null;
   let initPromise = null;
+  let activePrompt = null;
   const pending = new Map();
 
   const rejectAll = error => {
@@ -159,7 +191,7 @@ export function createAgyAcpClient({
     // 에이전트 요청 (Agent -> Client): 권한 요청 등
     if (msg.id !== undefined && msg.method) {
       if (msg.method === 'session/request_permission') {
-        const decision = evaluateAcpPermission(msg.params, { cwd, evaluate });
+        const decision = evaluateAcpPermission(msg.params, { cwd, evaluate, readOnly });
         if (!decision.allow && decision.verdict?.decision !== 'allow') {
           try { onGuardBlock({ command: decision.command, verdict: decision.verdict, toolCall: msg.params?.toolCall }); } catch {}
         }
@@ -181,6 +213,7 @@ export function createAgyAcpClient({
 
   function startProcess() {
     if (child) return;
+    clearStaleAgyAuthState({ env });
     child = spawnImpl(exe, ['acp', '--disable-telemetry'], {
       cwd,
       // AGY 전역 명령 훅이 ADE가 띄운 세션을 이 환경 변수로 알아본다.
@@ -266,6 +299,7 @@ export function createAgyAcpClient({
     if (model && model !== currentModel) {
       await sendRequest('session/set_config_option', { sessionId, configId: 'model', value: model });
       currentModel = model;
+      currentThinking = null;
     }
     if (thinkingLevel && thinkingLevel !== currentThinking) {
       await sendRequest('session/set_config_option', { sessionId, configId: 'thought_level', value: thinkingLevel });
@@ -278,19 +312,50 @@ export function createAgyAcpClient({
     return sessionId;
   }
 
-  async function prompt({ promptBlocks, model, thinkingLevel = 'high', signal, timeoutMs = 0 }) {
-    const sid = await ensureSession({ model, thinkingLevel, mode: 'default' });
+  async function prompt({ promptBlocks, model, thinkingLevel = 'high', mode = readOnly ? 'plan' : 'default', signal, timeoutMs = 0 }) {
+    const sid = await ensureSession({ model, thinkingLevel, mode });
     const onAbort = () => sendNotification('session/cancel', { sessionId: sid });
     if (signal?.aborted) {
       onAbort();
       throw Object.assign(Error('AGY ACP prompt cancelled'), { name: 'AbortError' });
     }
     signal?.addEventListener('abort', onAbort, { once: true });
+    let entry = null;
     try {
-      return await sendRequest('session/prompt', { sessionId: sid, prompt: promptBlocks }, { timeoutMs, signal });
+      const reqPromise = sendRequest('session/prompt', { sessionId: sid, prompt: promptBlocks }, { timeoutMs, signal });
+      entry = {
+        sessionId: sid,
+        settled: false,
+        promise: reqPromise.then(() => { entry.settled = true; }, () => { entry.settled = true; }),
+      };
+      activePrompt = entry;
+      return await reqPromise;
     } finally {
+      if (entry && activePrompt === entry) activePrompt = null;
       signal?.removeEventListener('abort', onAbort);
     }
+  }
+
+  /**
+   * 진행 중인 session/prompt에만 session/cancel을 보내고 graceMs 안에 정상 취소 응답이 오기를 기다린다.
+   * 응답이 제때 오면 같은 AGY 세션을 유지하고, 지연되면 프로세스를 안전하게 닫아 다음 턴과 겹치지 않게 한다.
+   */
+  async function cancelPrompt({ graceMs = 2500 } = {}) {
+    const current = activePrompt;
+    if (!current || current.settled || closed) return { cancelled: false, settled: true, closed: false };
+    sendNotification('session/cancel', { sessionId: current.sessionId });
+    let timer;
+    const outcome = await Promise.race([
+      current.promise.then(() => 'settled'),
+      new Promise(resolve => {
+        timer = setTimeout(() => resolve('timeout'), Math.max(0, graceMs));
+        timer.unref?.();
+      }),
+    ]);
+    clearTimeout(timer);
+    if (outcome === 'settled') return { cancelled: true, settled: true, closed: false };
+    await close();
+    return { cancelled: true, settled: false, closed: true };
   }
 
   /** 프로세스를 끝낸다. 돌려주는 약속은 프로세스가 실제로 끝났을 때(늦어도 exitWaitMs 뒤) 풀린다. */
@@ -332,6 +397,7 @@ export function createAgyAcpClient({
     get running() { return !!child && !closed; },
     ensureSession,
     prompt,
+    cancelPrompt,
     close,
   };
 }
@@ -364,7 +430,7 @@ const printUsage = usage => usage && typeof usage === 'object' ? {
  * 비대화 실행(`agy --print`)은 허가를 물을 수 없어 AGY가 셸 명령을 그대로 돌린다. ACP는 명령마다 허가를 물어 오므로 command-guard가 판정한다.
  * 받는 값과 돌려주는 값, onStep에 넘기는 단계의 모양은 agy-cli.mjs의 runAgyTurn과 같다. model은 '모델-추론수준'이다.
  */
-export async function runAgyAcpTurn({ exe, model, prompt, cwd, onStep = () => {}, timeoutMs = 0, env = process.env, signal, clientFactory = createAgyAcpClient }) {
+export async function runAgyAcpTurn({ exe, model, prompt, cwd, readOnly = false, onStep = () => {}, timeoutMs = 0, env = process.env, signal, clientFactory = createAgyAcpClient }) {
   const named = /^(.+)-(low|medium|high|xhigh)$/.exec(model ?? '');
   if (!named) return { status: 'unsupported', message: `AGY 모델 이름을 읽지 못했습니다: ${model}` };
   if (signal?.aborted) return { status: 'failed', message: '취소했습니다.' };
@@ -372,8 +438,8 @@ export async function runAgyAcpTurn({ exe, model, prompt, cwd, onStep = () => {}
   let steps = 0, answerStep = null, answer = '', afterTool = false, timedOut = false;
   const step = value => { try { onStep(value); } catch {} };
   const client = clientFactory({
-    exe, cwd, env, mcpServers: [],
-    onGuardBlock: info => denied.push(String(info?.command ?? '').replace(/\s+/g, ' ').slice(0, 80) || 'run_command'),
+    exe, cwd, env, mcpServers: [], ...(readOnly ? { readOnly: true } : {}),
+    onGuardBlock: info => denied.push(String(info?.command || info?.toolCall?.name || 'run_command').replace(/\s+/g, ' ').slice(0, 80) || 'run_command'),
     onUpdate: update => {
       const kind = update?.sessionUpdate;
       if (kind === 'agent_message_chunk' && update.content?.type === 'text' && update.content.text) {
@@ -405,7 +471,7 @@ export async function runAgyAcpTurn({ exe, model, prompt, cwd, onStep = () => {}
   signal?.addEventListener('abort', stop, { once: true });
   const timer = timeoutMs > 0 ? setTimeout(() => { timedOut = true; stop(); }, timeoutMs) : null;
   try {
-    const result = await client.prompt({ promptBlocks: [{ type: 'text', text: prompt }], model: named[1], thinkingLevel: named[2], signal });
+    const result = await client.prompt({ promptBlocks: [{ type: 'text', text: prompt }], model: named[1], thinkingLevel: named[2], ...(readOnly ? { mode: 'plan' } : {}), signal });
     const usage = printUsage(result?.usage), measured = { ...(usage ? { usage } : {}), durationMs: Date.now() - started };
     if (usage) step({ step_type: 'agent_response', step_index: answerStep ?? steps++, usage });
     // 답은 마지막 도구 뒤에 나온 글이다. 도구로 끝났으면 답이 없는 것이다.

@@ -29,6 +29,7 @@ export function createTeamTools({role,send}){
   model:{type:'string',minLength:1,description:'Connected model id of this provider. Omit for the provider default; on the default worker connection that is the model configured for it.'},
   thinkingLevel:{type:'string',enum:THINKING_LEVELS,description:'Reasoning level for this task. Omit for medium; a task that runs the configured default worker model runs at the level configured for it.'},
   attention:{type:'string',enum:ATTENTION_LEVELS,description:'How closely the user should watch this task in ADE. Omit for normal.'},
+  readOnly:{type:'boolean',description:'Isolate this task on a read-only worker (removes write, edit, terminal, browser, computer, MCP and peer messaging tools on Pi/Claude CLI; uses plan mode and default-deny permission checks on AGY ACP). Set true for reviews, audits and read-only research.'},
  },required:['provider','instruction'],additionalProperties:false};
  const tools=role==='main'?[
   {name:'delegate_tasks',label:'delegate_tasks',description:'Start a batch of project tasks in parallel and wait for every task to finish. Each task may set its model, reasoning level and attention. Returns full worker outputs and statuses automatically.',parameters:{type:'object',properties:{tasks:{type:'array',minItems:1,items:task},purpose:{type:'string',description:'One sentence stating the purpose of the current user instruction. Shown in ADE.'}},required:['tasks'],additionalProperties:false},execute:(_id,args,signal,onUpdate)=>request('delegate_tasks',args,signal,onUpdate)},
