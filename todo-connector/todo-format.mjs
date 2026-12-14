@@ -82,8 +82,16 @@ function renderProcessedRequests(processedRequests) {
   return lines;
 }
 
+const INBOX_GUIDE_LINES = [
+  '## 요청함 작성 안내 (Claude → 위젯)',
+  '- 같은 폴더의 `ADE Next 요청함.json`에 요청을 덧붙인다(새 번호 파일을 만들지 않고 기존 파일에 추가, `id`는 시각 포함 전역 유일).',
+  '- `op`는 `complete`·`add`·`update`를 쓰고, `target.action`에는 위 목록의 할 일 문구를 그대로 복사한다.',
+  '- 완료 예: `{"schemaVersion":1,"requests":[{"id":"req-20261214-1200-01","op":"complete","target":{"project":"프로젝트명","action":"위 목록 문구 그대로"}}]}`',
+  '- 추가·수정: `add`는 `item:{project,action,status,reason}`, `update`는 `target:{project,action}` + `patch:{action,status,reason}` 형식을 쓴다.',
+];
+
 // now를 주면 올린 지 몇 분 지났는지 붙인다(Worker가 읽어 줄 때). 파일로 내보낼 때는 시각만 적는다.
-export function renderTodo(todo, { publishedAt, now = null, processedRequests = [] } = {}) {
+export function renderTodo(todo, { publishedAt, now = null, processedRequests = [], includeInboxGuide = false } = {}) {
   const at = Date.parse(publishedAt);
   const ago = now !== null && Number.isFinite(at) ? ` (${Math.max(0, Math.round((now - at) / 60000))}분 전)` : '';
   const lines = [
@@ -95,5 +103,6 @@ export function renderTodo(todo, { publishedAt, now = null, processedRequests = 
   lines.push('', ...renderSection('내가 할 일', todo.userActions), '', ...renderSection('에이전트가 이어갈 일', todo.agentActions));
   const reqLines = renderProcessedRequests(processedRequests);
   if (reqLines.length > 0) lines.push('', ...reqLines);
+  if (includeInboxGuide) lines.push('', ...INBOX_GUIDE_LINES);
   return lines.join('\n') + '\n';
 }

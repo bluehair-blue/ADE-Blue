@@ -2,7 +2,7 @@
 // 로컬 상태 파일(data/todo-overrides.json)과 priorities.json 트랜잭션은 짧은 파일 락(.todo-state.lock)으로 직렬화한다.
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { lstat, mkdir, open, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, open, readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -11,6 +11,9 @@ import { formatKoreaIsoNow, MAX_SECTION_ACTIONS, VALID_CONFIDENCES, VALID_STATUS
 
 export const OVERRIDES_FILE = 'todo-overrides.json';
 export const INBOX_FILE = 'ADE Next 요청함.json';
+const INBOX_FILE_RE = /^ade next 요청함(?: \(\d+\))?\.json$/u;
+const INBOX_MAX_FILES = 20;
+const INBOX_TRANSIENT_WINDOW_MS = 10 * 60_000;
 const STATE_LOCK_FILE = '.todo-state.lock';
 const PUBLISH_LOCK_FILE = '.todo-publish.lock';
 const LOCK_RETRY_MAX_MS = 10_000;
@@ -32,6 +35,11 @@ const FIELD_LIMITS = {
   note: 240,
   id: 120,
 };
+
+export function isInboxFileName(name) {
+  if (typeof name !== 'string' || !name) return false;
+  return INBOX_FILE_RE.test(name.normalize('NFC').toLowerCase());
+}
 
 export function normalizeMatchText(value) {
   if (typeof value !== 'string') return '';
@@ -70,7 +78,7 @@ function normalizeSection(raw, fallback = null) {
 function normalizeOp(raw) {
   if (typeof raw !== 'string') return null;
   const v = raw.trim().toLowerCase();
-  if (['complete', 'dismiss', 'done', 'hide', 'remove'].includes(v)) return 'complete';
+  if (['complete', 'dismiss', 'done', 'hide', 'remove', 'drop', 'cancel', 'delete'].includes(v)) return 'complete';
   if (['add', 'create', 'new'].includes(v)) return 'add';
   if (['update', 'edit', 'modify', 'patch'].includes(v)) return 'update';
   return null;
@@ -398,7 +406,18 @@ export function applyOverrides(snapshot, overrides, { sessionLastUserAtMap = nul
  * 요청함 target과 일치하는 항목을 찾는다.
  * project 단독 매칭은 금지하고 ① 정규화 정확 일치, ② 같은 project 내 6자 이상 action 유일 부분 일치만 허용한다.
  */
-function findMatchingTargets(snapshot, { section = null, project = null, action = null }) {
+function tokenizeMatchText(text, excludeSet = null) {
+  const tokens = new Set();
+  for (const part of normalizeMatchText(text).split(/[^\p{L}\p{N}]+/u)) {
+    if (!part || [...part].length < 2) continue;
+    if (/^\d+$/.test(part)) continue;
+    if (excludeSet?.has(part)) continue;
+    tokens.add(part);
+  }
+  return tokens;
+}
+
+function findMatchingTargets(snapshot, { section = null, project = null, action = null, allowFuzzy = false }) {
   const normProj = normalizeMatchText(project);
   const normAct = normalizeMatchText(action);
   if (!normAct) return { status: 'invalid', matches: [] };
@@ -416,7 +435,7 @@ function findMatchingTargets(snapshot, { section = null, project = null, action 
     const projOk = !normProj || normalizeMatchText(c.item.project) === normProj;
     return actOk && projOk;
   });
-  if (exact.length === 1) return { status: 'found', matches: exact };
+  if (exact.length === 1) return { status: 'found', matchKind: 'exact', matches: exact };
   if (exact.length > 1) return { status: 'ambiguous', matches: exact };
 
   // 2) 차선: 같은 project 내에서 6자 이상 action 부분 일치(유일할 때만)
@@ -426,8 +445,33 @@ function findMatchingTargets(snapshot, { section = null, project = null, action 
       const candidateAct = normalizeMatchText(c.item.action);
       return candidateAct.includes(normAct) || normAct.includes(candidateAct);
     });
-    if (partial.length === 1) return { status: 'found', matches: partial };
+    if (partial.length === 1) return { status: 'found', matchKind: 'partial', matches: partial };
     if (partial.length > 1) return { status: 'ambiguous', matches: partial };
+  }
+
+  // 3) complete 전용 퍼지 보조: 같은 project 내에서 숫자·프로젝트명 제외 핵심 토큰 겹침(>=3개, 커버리지 >=0.8 또는 >=0.75 & 후보 절반 이상)
+  if (allowFuzzy && normProj) {
+    const projTokens = tokenizeMatchText(project);
+    const queryTokens = tokenizeMatchText(action, projTokens);
+    if (queryTokens.size >= 3) {
+      const fuzzy = [];
+      for (const c of pool) {
+        if (normalizeMatchText(c.item.project) !== normProj) continue;
+        const candTokens = tokenizeMatchText(c.item.action, projTokens);
+        if (candTokens.size === 0) continue;
+        let matched = 0;
+        for (const q of queryTokens) {
+          if (candTokens.has(q)) matched++;
+        }
+        const queryCov = matched / queryTokens.size;
+        const candCov = matched / candTokens.size;
+        if (matched >= 3 && (queryCov >= 0.8 || (queryCov >= 0.75 && candCov >= 0.5))) {
+          fuzzy.push(c);
+        }
+      }
+      if (fuzzy.length === 1) return { status: 'found', matchKind: 'fuzzy', matches: fuzzy };
+      if (fuzzy.length > 1) return { status: 'ambiguous', matches: fuzzy };
+    }
   }
 
   return { status: 'not_found', matches: [] };
@@ -634,7 +678,7 @@ function parseRequestItem(rawItem, { requireProjectAndAction = true } = {}) {
     return { error: '요청 항목 형식이 올바르지 않습니다.' };
   }
   const project = sanitizeSafeText(rawItem.project, FIELD_LIMITS.project);
-  const action = sanitizeSafeText(rawItem.action, FIELD_LIMITS.action);
+  const action = sanitizeSafeText(rawItem.action ?? rawItem.title, FIELD_LIMITS.action);
   if (requireProjectAndAction && (!project || !action)) {
     return { error: '프로젝트명과 할 일 내용이 모두 필요합니다.' };
   }
@@ -662,50 +706,138 @@ function parseRequestItem(rawItem, { requireProjectAndAction = true } = {}) {
 }
 
 /**
- * Google Drive 동기화 폴더의 `ADE Next 요청함.json`을 읽기 전용으로 읽어 미처리 요청만 1회 반영한다.
- * 일시적 잠금·0바이트·부분 동기화 오류는 영구 실패로 삼키지 않고 transient로 반환해 다음 주기에 재시도한다.
+ * Google Drive 동기화 폴더의 `ADE Next 요청함.json`(및 Google Drive 중복 번호 `ADE Next 요청함 (N).json`)을
+ * 읽기 전용으로 읽어 미처리 요청만 1회 반영한다.
+ * 파일별로 독립 파싱해 오래된 깨진 중복 파일 하나가 유효한 요청함 전체를 영구 차단하지 않게 한다.
  */
 export async function ingestInbox({ cloudFolder, dataDir, sourcePath, now = Date.now }) {
   if (!cloudFolder || !sourcePath) return { status: 'unconfigured', processed: 0 };
-  const inboxPath = path.join(cloudFolder, INBOX_FILE);
 
-  let st;
+  let entries;
   try {
-    st = await lstat(inboxPath);
+    entries = await readdir(cloudFolder, { withFileTypes: true });
   } catch (error) {
     if (error?.code === 'ENOENT') return { status: 'no_inbox', processed: 0 };
-    if (WINDOWS_BUSY.has(error?.code)) return { status: 'transient', processed: 0, reason: '요청함 파일 접근 대기 중' };
-    return { status: 'error', processed: 0, reason: '요청함 상태를 확인할 수 없습니다.' };
-  }
-  if (st.isSymbolicLink() || !st.isFile()) {
-    return { status: 'invalid_inbox', processed: 0, reason: '요청함이 일반 파일이 아닙니다.' };
-  }
-  if (st.size === 0) {
-    return { status: 'transient', processed: 0, reason: '요청함 동기화 진행 중(빈 파일)' };
-  }
-  if (st.size > INBOX_MAX_BYTES) {
-    return { status: 'invalid_inbox', processed: 0, reason: '요청함 파일 크기가 상한을 초과했습니다.' };
+    if (WINDOWS_BUSY.has(error?.code)) return { status: 'transient', processed: 0, reason: '요청함 폴더 접근 대기 중' };
+    return { status: 'error', processed: 0, reason: '요청함 폴더를 확인할 수 없습니다.' };
   }
 
-  let rawText;
-  try {
-    rawText = await readFile(inboxPath, 'utf8');
-  } catch (error) {
-    if (WINDOWS_BUSY.has(error?.code)) return { status: 'transient', processed: 0, reason: '요청함 파일 읽기 대기 중' };
-    return { status: 'error', processed: 0, reason: '요청함 파일을 읽을 수 없습니다.' };
+  const nowMsInitial = now();
+  const candidates = [];
+  let hasTransient = false;
+  let transientReason = null;
+  let hasInvalid = false;
+  let invalidReason = null;
+
+  for (const entry of entries) {
+    if (!isInboxFileName(entry.name)) continue;
+    const filePath = path.join(cloudFolder, entry.name);
+    let st;
+    try {
+      st = await lstat(filePath);
+    } catch (error) {
+      if (error?.code === 'ENOENT') continue;
+      if (WINDOWS_BUSY.has(error?.code)) {
+        hasTransient = true;
+        transientReason ??= '요청함 파일 접근 대기 중';
+      } else {
+        hasInvalid = true;
+        invalidReason ??= '요청함 상태를 확인할 수 없습니다.';
+      }
+      continue;
+    }
+    if (st.isSymbolicLink() || !st.isFile()) {
+      hasInvalid = true;
+      invalidReason ??= '요청함이 일반 파일이 아닙니다.';
+      continue;
+    }
+    candidates.push({ name: entry.name, filePath, st });
   }
 
-  let doc;
-  try {
-    doc = JSON.parse(rawText.replace(/^\uFEFF/, ''));
-  } catch {
-    return { status: 'transient', processed: 0, reason: '요청함 JSON 구문 확인 대기 중' };
+  if (candidates.length === 0) {
+    if (hasTransient) return { status: 'transient', processed: 0, reason: transientReason };
+    if (hasInvalid) return { status: 'invalid_inbox', processed: 0, reason: invalidReason };
+    return { status: 'no_inbox', processed: 0 };
   }
-  if (!doc || typeof doc !== 'object' || Array.isArray(doc) || doc.schemaVersion !== 1 || !Array.isArray(doc.requests)) {
-    return { status: 'invalid_inbox', processed: 0, reason: '요청함 스키마 형식이 올바르지 않습니다.' };
+
+  candidates.sort((a, b) => a.st.mtimeMs - b.st.mtimeMs || a.name.localeCompare(b.name));
+  const boundedCandidates = candidates.slice(-INBOX_MAX_FILES);
+
+  const validDocs = [];
+  const skippedFiles = [];
+  let hasEmptyValid = false;
+  for (const { name, filePath, st } of boundedCandidates) {
+    const isRecent = !Number.isFinite(st.mtimeMs) || (nowMsInitial - st.mtimeMs <= INBOX_TRANSIENT_WINDOW_MS);
+    if (st.size === 0) {
+      if (isRecent) {
+        hasTransient = true;
+        transientReason ??= `요청함 동기화 진행 중(빈 파일: ${name})`;
+      } else {
+        hasInvalid = true;
+        const reason = `오래된 빈 요청함 파일 건너뜀: ${name}`;
+        invalidReason ??= reason;
+        skippedFiles.push({ name, reason });
+      }
+      continue;
+    }
+    if (st.size > INBOX_MAX_BYTES) {
+      hasInvalid = true;
+      const reason = `요청함 파일 크기가 상한을 초과했습니다: ${name}`;
+      invalidReason ??= reason;
+      skippedFiles.push({ name, reason });
+      continue;
+    }
+
+    let rawText;
+    try {
+      rawText = await readFile(filePath, 'utf8');
+    } catch (error) {
+      if (WINDOWS_BUSY.has(error?.code) && isRecent) {
+        hasTransient = true;
+        transientReason ??= `요청함 파일 읽기 대기 중: ${name}`;
+      } else {
+        hasInvalid = true;
+        const reason = `요청함 파일을 읽을 수 없습니다: ${name}`;
+        invalidReason ??= reason;
+        skippedFiles.push({ name, reason });
+      }
+      continue;
+    }
+
+    let doc;
+    try {
+      doc = JSON.parse(rawText.replace(/^\uFEFF/, ''));
+    } catch {
+      if (isRecent) {
+        hasTransient = true;
+        transientReason ??= `요청함 JSON 구문 확인 대기 중: ${name}`;
+      } else {
+        hasInvalid = true;
+        const reason = `손상된 요청함 파일 건너뜀: ${name}`;
+        invalidReason ??= reason;
+        skippedFiles.push({ name, reason });
+      }
+      continue;
+    }
+    if (!doc || typeof doc !== 'object' || Array.isArray(doc) || doc.schemaVersion !== 1 || !Array.isArray(doc.requests)) {
+      hasInvalid = true;
+      const reason = `요청함 스키마 형식이 올바르지 않습니다: ${name}`;
+      invalidReason ??= reason;
+      skippedFiles.push({ name, reason });
+      continue;
+    }
+    if (doc.requests.length === 0) {
+      hasEmptyValid = true;
+      continue;
+    }
+    validDocs.push({ name, doc });
   }
-  if (doc.requests.length === 0) {
-    return { status: 'empty', processed: 0 };
+
+  if (validDocs.length === 0) {
+    if (hasTransient) return { status: 'transient', processed: 0, reason: transientReason };
+    if (hasEmptyValid) return { status: 'empty', processed: 0 };
+    if (hasInvalid) return { status: 'invalid_inbox', processed: 0, reason: invalidReason };
+    return { status: 'no_inbox', processed: 0 };
   }
 
   const lockPath = path.join(dataDir, STATE_LOCK_FILE);
@@ -715,20 +847,19 @@ export async function ingestInbox({ cloudFolder, dataDir, sourcePath, now = Date
     const overrides = await readOverrides(dataDir);
     const processedSet = new Set(overrides.processedRequestIds);
     const inboxActiveIds = new Set();
-    for (const r of doc.requests) {
-      const id = sanitizeSafeText(r?.id, FIELD_LIMITS.id);
-      if (id) inboxActiveIds.add(id);
-    }
-
     const pending = [];
-    for (const req of doc.requests) {
-      const id = sanitizeSafeText(req?.id, FIELD_LIMITS.id);
-      if (!id) continue;
-      if (processedSet.has(id)) continue;
-      processedSet.add(id);
-      pending.push({ raw: req, id });
+    for (const { doc } of validDocs) {
+      for (const req of doc.requests) {
+        const id = sanitizeSafeText(req?.id, FIELD_LIMITS.id);
+        if (!id) continue;
+        inboxActiveIds.add(id);
+        if (processedSet.has(id)) continue;
+        processedSet.add(id);
+        pending.push({ raw: req, id });
+      }
     }
     if (pending.length === 0) {
+      if (hasTransient) return { status: 'transient', processed: 0, reason: transientReason };
       return { status: 'unchanged', processed: 0 };
     }
 
@@ -737,7 +868,10 @@ export async function ingestInbox({ cloudFolder, dataDir, sourcePath, now = Date
     const results = [];
 
     for (const { raw, id } of pending) {
-      const op = normalizeOp(raw.op ?? raw.actionType ?? raw.type);
+      const rawOpText = typeof (raw.op ?? raw.actionType ?? raw.type) === 'string'
+        ? String(raw.op ?? raw.actionType ?? raw.type).trim().toLowerCase()
+        : '';
+      const op = normalizeOp(rawOpText);
       const section = normalizeSection(raw.section, null);
       const note = sanitizeSafeText(raw.note, FIELD_LIMITS.note);
       let outcome;
@@ -746,14 +880,18 @@ export async function ingestInbox({ cloudFolder, dataDir, sourcePath, now = Date
         outcome = { id, op: 'unknown', status: 'invalid', appliedAt: nowIso, detail: '지원하지 않는 요청 종류입니다.' };
       } else if (op === 'complete') {
         const targetProj = sanitizeSafeText(raw.target?.project ?? raw.project, FIELD_LIMITS.project);
-        const targetAct = sanitizeSafeText(raw.target?.action ?? raw.action, FIELD_LIMITS.action);
-        const found = findMatchingTargets(snapshot, { section, project: targetProj, action: targetAct });
+        const targetAct = sanitizeSafeText(raw.target?.action ?? raw.target?.title ?? raw.action ?? raw.title, FIELD_LIMITS.action);
+        const found = findMatchingTargets(snapshot, { section, project: targetProj, action: targetAct, allowFuzzy: true });
         if (found.status === 'found') {
           const hit = found.matches[0];
           recordDismissed(overrides, { section: hit.section, item: hit.item, nowIso, source: 'inbox', requestId: id, note });
           snapshot = applyOverrides(snapshot, overrides, { nowMs });
           snapshotDirty = true;
-          outcome = { id, op, status: 'applied', appliedAt: nowIso, detail: '할 일을 완료 처리했습니다.' };
+          const verb = ['drop', 'cancel', 'delete'].includes(rawOpText) ? '목록에서 제외했습니다' : '완료 처리했습니다';
+          const matchedNote = found.matchKind && found.matchKind !== 'exact'
+            ? ` (${found.matchKind === 'fuzzy' ? '토큰 일치' : '부분 일치'}: ${sanitizeSafeText(hit.item.action, 60)})`
+            : '';
+          outcome = { id, op, status: 'applied', appliedAt: nowIso, detail: `할 일을 ${verb}.${matchedNote}` };
         } else if (found.status === 'ambiguous') {
           outcome = { id, op, status: 'ambiguous', appliedAt: nowIso, detail: '일치하는 할 일이 여러 건 있어 대상을 특정하지 못했습니다.' };
         } else if (found.status === 'invalid') {
@@ -802,7 +940,7 @@ export async function ingestInbox({ cloudFolder, dataDir, sourcePath, now = Date
         }
       } else if (op === 'update') {
         const targetProj = sanitizeSafeText(raw.target?.project, FIELD_LIMITS.project);
-        const targetAct = sanitizeSafeText(raw.target?.action, FIELD_LIMITS.action);
+        const targetAct = sanitizeSafeText(raw.target?.action ?? raw.target?.title, FIELD_LIMITS.action);
         const patchSource = raw.patch ?? raw.item;
         const parsed = parseRequestItem(patchSource, { requireProjectAndAction: false });
         if (parsed.error) {
@@ -813,7 +951,7 @@ export async function ingestInbox({ cloudFolder, dataDir, sourcePath, now = Date
           if (Object.keys(patch).length === 0) {
             outcome = { id, op, status: 'invalid', appliedAt: nowIso, detail: '수정할 필드가 비어 있습니다.' };
           } else {
-            const found = findMatchingTargets(snapshot, { section, project: targetProj, action: targetAct });
+            const found = findMatchingTargets(snapshot, { section, project: targetProj, action: targetAct, allowFuzzy: false });
             if (found.status === 'found') {
               const hit = found.matches[0];
               const hitKey = makeItemKey(hit.section, hit.item.project, hit.item.action);
@@ -888,7 +1026,14 @@ export async function ingestInbox({ cloudFolder, dataDir, sourcePath, now = Date
     if (snapshotDirty) {
       await writeJsonAtomic(sourcePath, snapshot);
     }
-    return { status: 'processed', processed: results.length, snapshotUpdated: snapshotDirty, results };
+    return {
+      status: 'processed',
+      processed: results.length,
+      snapshotUpdated: snapshotDirty,
+      results,
+      ...(hasTransient ? { hasTransient: true, transientReason } : {}),
+      ...(skippedFiles.length > 0 ? { skippedFiles } : {}),
+    };
   });
 }
 

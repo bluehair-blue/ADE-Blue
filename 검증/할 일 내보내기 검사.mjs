@@ -126,6 +126,7 @@ test('공식 MCP SDK 클라이언트가 Worker에 붙어 도구를 찾고 할 �
   assert.match(text, /\[확인 필요\] 블로그 — 휴대폰 실기 확인/);
   assert.match(text, /## 에이전트가 이어갈 일 \(1\)/);
   assert.match(text, /올린 시각: .+분 전\)/);
+  assert.ok(!text.includes('## 요청함 작성 안내'), 'Worker MCP 읽기 전용 출력에는 폴더 요청함 안내를 붙이지 않는다');
   assert.ok(!text.includes('Projects'), '로컬 경로가 글에 실리지 않는다');
   assert.equal(result.structuredContent.todo.userActions.length, 2, '협상한 버전(2025-06-18 이후)에는 structuredContent가 붙는다');
 });
@@ -149,6 +150,8 @@ test('동기화 폴더로 내보내기: 줄인 .json과 읽기용 .md를 쓰고,
   assert.ok(!JSON.stringify(json).includes('projectPath'));
   const md = fs.readFileSync(path.join(folder, `${EXPORT_NAME}.md`), 'utf8');
   assert.match(md, /^# ADE Next 위젯의 '오늘의 할 일'/);
+  assert.match(md, /## 요청함 작성 안내/);
+  assert.match(md, /ADE Next 요청함\.json/);
   assert.ok(!md.includes('분 전'), '파일에는 지난 시간을 적지 않는다');
   assert.deepEqual(fs.readdirSync(folder).sort(), [`${EXPORT_NAME}.json`, `${EXPORT_NAME}.md`], '임시 파일이 남지 않는다');
 

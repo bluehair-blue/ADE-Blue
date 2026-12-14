@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace AdeNext;
 
@@ -12,7 +13,8 @@ sealed record DismissedTodoEntry(string Key, string Section, string Project, str
 sealed class TodoCloudSync : IDisposable
 {
     const string OverridesFileName = "todo-overrides.json";
-    const string InboxFileName = "ADE Next 요청함.json";
+    const string InboxFilePattern = "ADE Next 요청함*.json";
+    static readonly Regex InboxFileRegex = new(@"^ADE Next 요청함(?: \(\d+\))?\.json$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     const int DebounceMs = 500;
     const int BridgeTimeoutMs = 30_000;
 
@@ -34,7 +36,7 @@ sealed class TodoCloudSync : IDisposable
     int pendingSync;
     int forceNextSync;
     (DateTime MtimeUtc, long Length)? lastTodoStamp;
-    (DateTime MtimeUtc, long Length)? lastInboxStamp;
+    string? lastInboxStamp;
 
     internal TodoCloudSync(
         string root,
@@ -87,6 +89,34 @@ sealed class TodoCloudSync : IDisposable
 
     static string? Str(JsonElement obj, string name)
         => obj.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(v.GetString()) ? v.GetString() : null;
+
+    internal static bool IsInboxFileName(string? name)
+        => !string.IsNullOrWhiteSpace(name) && InboxFileRegex.IsMatch(name.Normalize(NormalizationForm.FormC));
+
+    static string? ReadInboxStamp(string? folder)
+    {
+        if (string.IsNullOrWhiteSpace(folder)) return null;
+        try
+        {
+            if (!Directory.Exists(folder)) return null;
+            var entries = new List<(string Name, long Ticks, long Length)>();
+            foreach (var file in Directory.EnumerateFiles(folder, InboxFilePattern))
+            {
+                var name = Path.GetFileName(file);
+                if (!IsInboxFileName(name)) continue;
+                try
+                {
+                    var info = new FileInfo(file);
+                    if (info.Exists) entries.Add((name.Normalize(NormalizationForm.FormC), info.LastWriteTimeUtc.Ticks, info.Length));
+                }
+                catch { }
+            }
+            if (entries.Count == 0) return null;
+            entries.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name));
+            return string.Join("|", entries.Select(e => $"{e.Name}:{e.Ticks}:{e.Length}"));
+        }
+        catch { return null; }
+    }
 
     static (DateTime MtimeUtc, long Length)? ReadStamp(string? filePath)
     {
@@ -149,14 +179,17 @@ sealed class TodoCloudSync : IDisposable
         try
         {
             if (!Directory.Exists(cloudFolder)) return;
-            var watcher = new FileSystemWatcher(cloudFolder, InboxFileName)
+            var watcher = new FileSystemWatcher(cloudFolder, InboxFilePattern)
             {
                 NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size,
             };
-            void OnInboxEvent() => ScheduleDebouncedSync(immediate: false);
-            watcher.Created += (_, _) => OnInboxEvent();
-            watcher.Changed += (_, _) => OnInboxEvent();
-            watcher.Renamed += (_, _) => OnInboxEvent();
+            void OnInboxEvent(string? name)
+            {
+                if (IsInboxFileName(name)) ScheduleDebouncedSync(immediate: false);
+            }
+            watcher.Created += (_, e) => OnInboxEvent(e.Name);
+            watcher.Changed += (_, e) => OnInboxEvent(e.Name);
+            watcher.Renamed += (_, e) => { if (IsInboxFileName(e.Name) || IsInboxFileName(e.OldName)) ScheduleDebouncedSync(immediate: false); };
             watcher.Error += (_, _) =>
             {
                 try { watcher.Dispose(); } catch { }
@@ -171,7 +204,7 @@ sealed class TodoCloudSync : IDisposable
     bool FilesChangedSinceLastSync()
     {
         var curTodo = ReadStamp(todoPath);
-        var curInbox = cloudFolder is not null ? ReadStamp(Path.Combine(cloudFolder, InboxFileName)) : null;
+        var curInbox = cloudFolder is not null ? ReadInboxStamp(cloudFolder) : null;
         lock (debounceLock)
         {
             return curTodo != lastTodoStamp || curInbox != lastInboxStamp;
@@ -181,7 +214,7 @@ sealed class TodoCloudSync : IDisposable
     void UpdateStamps(bool updateTodo, bool updateInbox)
     {
         var curTodo = updateTodo ? ReadStamp(todoPath) : null;
-        var curInbox = updateInbox && cloudFolder is not null ? ReadStamp(Path.Combine(cloudFolder, InboxFileName)) : null;
+        var curInbox = updateInbox && cloudFolder is not null ? ReadInboxStamp(cloudFolder) : null;
         lock (debounceLock)
         {
             if (updateTodo) lastTodoStamp = curTodo;
@@ -203,6 +236,7 @@ sealed class TodoCloudSync : IDisposable
             {
                 var st = Str(inbox, "status");
                 if (st is "transient" or "error") inboxOk = false;
+                if (inbox.TryGetProperty("hasTransient", out var ht) && ht.ValueKind == JsonValueKind.True) inboxOk = false;
                 if (inbox.TryGetProperty("snapshotUpdated", out var su) && su.ValueKind == JsonValueKind.True) snapshotUpdated = true;
             }
             var todoOk = true;

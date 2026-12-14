@@ -12,6 +12,7 @@ import { TodoShapeError, renderTodo, shapeTodo } from './todo-format.mjs';
 const REPO_ROOT = path.resolve(import.meta.dirname, '..');
 const STATUS_FILE = 'todo-connector-status.json';
 export const EXPORT_NAME = 'ADE Next 할 일';
+const FOLDER_FORMAT_VERSION = 2;
 const TIMEOUT_MS = 20_000;
 const WINDOWS_BUSY = new Set(['EPERM', 'EBUSY', 'EACCES']);
 const QUIET = new Set(['unchanged', 'unconfigured', 'disabled']);
@@ -103,7 +104,7 @@ async function exportToFolder({ todo, processedRequests = [], hash, folder, prev
   try {
     const envelope = processedRequests.length > 0 ? { publishedAt, todo, processedRequests } : { publishedAt, todo };
     await writeAtomic(jsonFile, JSON.stringify(envelope, null, 2) + '\n');
-    await writeAtomic(mdFile, renderTodo(todo, { publishedAt, processedRequests }));
+    await writeAtomic(mdFile, renderTodo(todo, { publishedAt, processedRequests, includeInboxGuide: true }));
   } catch (error) {
     return { status: 'error', folder, reason: error?.message ?? String(error), lastHash: previous?.lastHash ?? null, lastWrittenAt: previous?.lastWrittenAt ?? null };
   }
@@ -165,7 +166,7 @@ export async function publishTodo({ sourcePath, dataDir, cloudFolder = null, set
   const body = JSON.stringify(todo);
   const workerHash = createHash('sha256').update(body).digest('hex');
   const folderHash = createHash('sha256')
-    .update(cleanProcessed.length > 0 ? JSON.stringify({ todo, processedRequests: cleanProcessed }) : body)
+    .update(JSON.stringify({ formatVersion: FOLDER_FORMAT_VERSION, todo, ...(cleanProcessed.length > 0 ? { processedRequests: cleanProcessed } : {}) }))
     .digest('hex');
 
   const result = {

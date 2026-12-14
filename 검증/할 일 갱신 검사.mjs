@@ -967,3 +967,131 @@ test('Pi 세션 threadId 우선 정규화, ade_claude_session 중복 제외, unc
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('요청함 호환: Drive 중복 번호 파일(ADE Next 요청함 (1).json), title/drop 별칭, complete 안전 퍼지 매칭, 오래된 깨진 파일 격리', async () => {
+  const root = makeTempDir('todo-inbox-compat-');
+  try {
+    const dataDir = path.join(root, 'data');
+    const cloudFolder = path.join(root, 'drive');
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.mkdirSync(cloudFolder, { recursive: true });
+    const sourcePath = path.join(dataDir, 'priorities.json');
+    const baseNow = Date.parse('2026-12-14T11:20:00+09:00');
+
+    const snapshot = {
+      schemaVersion: 1,
+      reviewedAt: '2026-12-14T10:38:40+09:00',
+      sourceSignature: 'sig-compat',
+      summary: '호환성 테스트',
+      userActions: [
+        {
+          id: 'u1',
+          project: 'ADE-next',
+          action: '내보내기 저장소(3c55047) 원격 push 및 ADE 서버 재시작(restart-ade.cmd)·위젯 실행본(AdeNext.exe) 교체',
+          status: 'next',
+        },
+        {
+          id: 'u2',
+          project: '일반 대화',
+          action: 'ISA 서민형 증빙 제출(2026-12-31 마감) 및 KB 트래블러스 체크카드 발급·소액 구독 결제 테스트',
+          status: 'next',
+        },
+        {
+          id: 'u3',
+          project: 'CMS',
+          action: 'CMS 저장소 lock-issues 워크플로 반복 실패 원인 정리',
+          status: 'next',
+        },
+      ],
+      codexActions: [],
+      limitations: [],
+    };
+    fs.writeFileSync(sourcePath, JSON.stringify(snapshot, null, 2), 'utf8');
+
+    // 1) 오래된 깨진 기본 요청함(15분 전 mtime)이 있어도 유효한 (1) 요청함 처리를 영구 차단하지 않아야 한다.
+    const brokenOld = path.join(cloudFolder, INBOX_FILE);
+    fs.writeFileSync(brokenOld, '{ broken old json', 'utf8');
+    const staleDate = new Date(baseNow - 15 * 60_000);
+    fs.utimesSync(brokenOld, staleDate, staleDate);
+
+    // 2) Google Drive 중복 번호 파일에 Claude Duet 실제 형식(title, type: complete/drop, 요약 제목, 오탐 방지용 제목) 작성
+    const dupInbox = path.join(cloudFolder, 'ADE Next 요청함 (1).json');
+    fs.writeFileSync(dupInbox, JSON.stringify({
+      schemaVersion: 1,
+      writer: 'Claude',
+      requests: [
+        {
+          // 오탐 방지: ADE/서버/재시작/위젯 등 일부 단어만 겹치는 다른 작업은 매칭되면 안 됨
+          id: 'req-false-pos',
+          type: 'complete',
+          project: 'ADE-next',
+          title: 'ADE 서버 재시작 후 위젯 확인 2026 12 31',
+        },
+        {
+          // update에는 퍼지 매칭을 적용하지 않아 엉뚱한 카드 수정 방지
+          id: 'req-update-no-fuzzy',
+          type: 'update',
+          target: { project: 'ADE-next', title: '내보내기 저장소 원격 push, ADE 서버 재시작, AdeNext.exe 교체' },
+          patch: { status: 'blocked' },
+        },
+        {
+          // 실제 요약 제목(토큰 9/9 일치) → complete 퍼지 매칭 성공 + detail에 일치 제목 기록
+          id: 'req-20261214-01',
+          type: 'complete',
+          project: 'ADE-next',
+          title: '내보내기 저장소 원격 push, ADE 서버 재시작, AdeNext.exe 교체',
+          status: '완료',
+        },
+        {
+          // 부분 일치(ISA 서민형 증빙 제출)
+          id: 'req-20261214-02',
+          type: 'complete',
+          project: '일반 대화',
+          title: 'ISA 서민형 증빙 제출',
+        },
+        {
+          // drop 동작 별칭 → 목록 제외
+          id: 'req-20261214-05',
+          type: 'drop',
+          project: 'CMS',
+          title: 'CMS 저장소 lock-issues 워크플로 반복 실패 원인 정리',
+        },
+        {
+          // add에서도 title 별칭 허용
+          id: 'req-add-title',
+          op: 'add',
+          section: 'user',
+          item: { project: '메모', title: 'title 필드로 추가한 수동 할 일', status: 'next' },
+        },
+      ],
+    }, null, 2), 'utf8');
+
+    const res = await ingestInbox({ cloudFolder, dataDir, sourcePath, now: () => baseNow });
+    assert.equal(res.status, 'processed');
+    assert.equal(res.processed, 6);
+    const byId = new Map(res.results.map(r => [r.id, r]));
+    assert.equal(byId.get('req-false-pos').status, 'not_found', '오탐 우려가 있는 낮은 커버리지 요청은 거절되어야 한다');
+    assert.equal(byId.get('req-update-no-fuzzy').status, 'not_found', 'update는 퍼지 매칭을 쓰지 않아야 한다');
+    assert.equal(byId.get('req-20261214-01').status, 'applied', '요약 제목이 핵심 토큰 일치로 완료 처리되어야 한다');
+    assert.match(byId.get('req-20261214-01').detail, /토큰 일치:/);
+    assert.equal(byId.get('req-20261214-02').status, 'applied');
+    assert.match(byId.get('req-20261214-02').detail, /부분 일치:/);
+    assert.equal(byId.get('req-20261214-05').status, 'applied', 'drop 동작이 완료/제외로 처리되어야 한다');
+    assert.match(byId.get('req-20261214-05').detail, /목록에서 제외/);
+    assert.equal(byId.get('req-add-title').status, 'applied', 'add에서 title 별칭이 동작해야 한다');
+
+    const after = JSON.parse(fs.readFileSync(sourcePath, 'utf8'));
+    assert.deepEqual(after.userActions.map(x => x.action), ['title 필드로 추가한 수동 할 일']);
+
+    // 재실행 시 오래된 깨진 파일이 있더라도 unchanged(transient 무한 반복 없음)
+    const repeat = await ingestInbox({ cloudFolder, dataDir, sourcePath, now: () => baseNow + 10_000 });
+    assert.equal(repeat.status, 'unchanged');
+
+    // 관련 없는 이름의 파일은 무시되어야 함
+    fs.writeFileSync(path.join(cloudFolder, 'ADE Next 요청함 백업.json'), '{ broken', 'utf8');
+    const stillUnchanged = await ingestInbox({ cloudFolder, dataDir, sourcePath, now: () => baseNow + 20_000 });
+    assert.equal(stillUnchanged.status, 'unchanged');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
