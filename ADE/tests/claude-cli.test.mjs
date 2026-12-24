@@ -41,10 +41,21 @@ test('the CLI runs with no tools, MCP servers, hooks or CLAUDE.md, under the rev
  assert.deepEqual(['off','minimal','low','medium','high','xhigh','max'].map(claudeEffort),['low','low','low','medium','high','xhigh','max']);
 });
 
-test('API keys from .env are withheld so the CLI answers on the subscription login',()=>{
- const env=claudeSubscriptionEnvironment({PATH:'bin',ANTHROPIC_API_KEY:'k',anthropic_auth_token:'t',ANTHROPIC_WORKSPACE_ID:'w',ANTHROPIC_BASE_URL:'https://proxy',CLAUDECODE:'1',CLAUDE_CODE_USE_VERTEX:'1',CLAUDE_CODE_USE_BEDROCK:'1',GOOGLE_APPLICATION_CREDENTIALS:'g'});
+test('API keys from .env are withheld so the CLI answers on the subscription login',async()=>{
+ const env=claudeSubscriptionEnvironment({PATH:'bin',ANTHROPIC_API_KEY:'k',anthropic_auth_token:'t',ANTHROPIC_WORKSPACE_ID:'w',ANTHROPIC_BASE_URL:'https://proxy',CLAUDECODE:'1',CLAUDE_CODE_USE_VERTEX:'1',CLAUDE_CODE_USE_BEDROCK:'1',GOOGLE_APPLICATION_CREDENTIALS:'g',disable_autoupdater:'0'});
  assert.deepEqual(Object.keys(env).filter(name=>/^(anthropic_|claudecode$|claude_code_use_)/i.test(name)),[]);
- assert.equal(env.PATH,'bin');assert.equal(env.GOOGLE_APPLICATION_CREDENTIALS,'g');assert.equal(env.CLAUDE_CODE_DISABLE_AUTO_MEMORY,'1');
+ assert.equal(env.PATH,'bin');assert.equal(env.GOOGLE_APPLICATION_CREDENTIALS,'g');assert.equal(env.CLAUDE_CODE_DISABLE_AUTO_MEMORY,'1');assert.equal(env.DISABLE_AUTOUPDATER,'1');assert.equal(env.disable_autoupdater,undefined);
+ const {claudeUsageEnvironment,probeClaudeUsage}=await import('../../cli-usage/read-claude.mjs');
+ const usageEnv=claudeUsageEnvironment({PATH:'bin',ANTHROPIC_API_KEY:'k',CLAUDECODE:'1',disable_autoupdater:'0'});
+ assert.equal(usageEnv.PATH,'bin');assert.equal(usageEnv.ANTHROPIC_API_KEY,undefined);assert.equal(usageEnv.CLAUDECODE,undefined);assert.equal(usageEnv.DISABLE_AUTOUPDATER,'1');assert.equal(usageEnv.disable_autoupdater,undefined);
+ let seenOpts=null;
+ const probeRes=await probeClaudeUsage({exe:'claude.exe',env:{PATH:'bin',ANTHROPIC_API_KEY:'k',disable_autoupdater:'0'},spawnImpl:(_exe,_args,opts)=>{
+  seenOpts=opts;
+  const child=Object.assign(new EventEmitter(),{pid:5151,stdout:new PassThrough(),stderr:new PassThrough(),kill(){}});
+  setImmediate(()=>{child.stdout.end(JSON.stringify({result:'Current session: 12% used · resets 5pm (Asia/Seoul)\nCurrent week (all models): 8% used · resets Dec 25, 6am (Asia/Seoul)'}));child.emit('close',0);});
+  return child;
+ }});
+ assert.equal(probeRes.ok,true);assert.equal(seenOpts.windowsHide,true);assert.equal(seenOpts.env.DISABLE_AUTOUPDATER,'1');assert.equal(seenOpts.env.disable_autoupdater,undefined);assert.equal(seenOpts.env.ANTHROPIC_API_KEY,undefined);
 });
 
 test('result lines become an answer or a reason, and an expired login reads as logged out',()=>{

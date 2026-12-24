@@ -4,17 +4,18 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
-namespace AdeNext;
+namespace AdeBlue;
 
 sealed record DismissedTodoEntry(string Key, string Section, string Project, string Action, string? DismissedAt);
 
-// 위젯 수동 완료/복원 및 로컬 ↔ 동기화 폴더(ADE Next 할 일 / ADE Next 요청함) 실시간 양방향 브리지.
+// 위젯 수동 완료/복원 및 로컬 ↔ 동기화 폴더(ADE Blue 할 일 / ADE Blue 요청함) 실시간 양방향 브리지.
 // 변이·동기화는 node.exe todo-sync/todo-overrides.mjs를 SemaphoreSlim(1,1)으로 직렬 실행해 중복 프로세스와 레이스를 막는다.
 sealed class TodoCloudSync : IDisposable
 {
     const string OverridesFileName = "todo-overrides.json";
-    const string InboxFilePattern = "ADE Next 요청함*.json";
-    static readonly Regex InboxFileRegex = new(@"^ADE Next 요청함(?: \(\d+\))?\.json$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    // 정식 이름은 ADE Blue다. 클라우드의 Claude가 예전 안내대로 ADE Next 이름으로 쓴 요청도 읽는다. 정확한 이름은 아래 정규식이 가린다.
+    const string InboxFilePattern = "ADE * 요청함*.json";
+    static readonly Regex InboxFileRegex = new(@"^ADE (?:Blue|Next) 요청함(?: \(\d+\))?\.json$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     const int DebounceMs = 500;
     const int BridgeTimeoutMs = 30_000;
 
@@ -31,8 +32,10 @@ sealed class TodoCloudSync : IDisposable
     readonly CancellationTokenSource lifetime = new();
     readonly object debounceLock = new();
     System.Threading.Timer? debounceTimer;
+    readonly object watcherLock = new();
     FileSystemWatcher? inboxWatcher;
-    bool disposed;
+    volatile bool disposed;
+    int fallbackBusy;
     int pendingSync;
     int forceNextSync;
     (DateTime MtimeUtc, long Length)? lastTodoStamp;
@@ -145,21 +148,35 @@ sealed class TodoCloudSync : IDisposable
     internal void Start()
     {
         if (disposed || !CanRunBridge) return;
-        EnsureInboxWatcher();
         if (HasCloudTarget)
         {
             Interlocked.Exchange(ref forceNextSync, 1);
             ScheduleDebouncedSync(immediate: true);
         }
+        CheckCloudInBackground(syncIfChanged: false);
     }
 
     // 로그온 직후 드라이브 미마운트·감시 오류에도 1분 주기마다 감시기를 재부착하고 누락된 변경을 보충한다.
     internal void EnsureWatchersAndFallbackSync()
     {
         if (disposed || !CanRunBridge) return;
-        EnsureInboxWatcher();
-        if (!HasCloudTarget) return;
-        if (FilesChangedSinceLastSync()) ScheduleDebouncedSync(immediate: false);
+        CheckCloudInBackground(syncIfChanged: true);
+    }
+
+    // 부르는 곳은 UI 스레드다. 동기화 드라이브(G:)는 존재 확인만으로도 몇 초씩 멈출 수 있어 폴더를 건드리는 일은 모두 백그라운드에서 한다.
+    // 앞선 확인이 드라이브에 묶여 있으면 이번 주기는 건너뛴다. 스레드가 1분마다 하나씩 쌓이지 않는다.
+    void CheckCloudInBackground(bool syncIfChanged)
+    {
+        if (Interlocked.Exchange(ref fallbackBusy, 1) != 0) return;
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                EnsureInboxWatcher();
+                if (syncIfChanged && !disposed && HasCloudTarget && FilesChangedSinceLastSync()) ScheduleDebouncedSync(immediate: false);
+            }
+            finally { Interlocked.Exchange(ref fallbackBusy, 0); }
+        });
     }
 
     internal void NotifyLocalTodoChanged()
@@ -173,32 +190,56 @@ sealed class TodoCloudSync : IDisposable
         ScheduleDebouncedSync(immediate: false);
     }
 
+    // 검사가 감시기를 만든 뒤 등록하기 전에 끼어드는 자리.
+    internal Action<FileSystemWatcher>? TestWatcherCreated;
+    internal bool TestWatching { get { lock (watcherLock) return inboxWatcher is not null; } }
+
     void EnsureInboxWatcher()
     {
-        if (disposed || cloudFolder is null || inboxWatcher is not null) return;
+        if (disposed || cloudFolder is null) return;
+        lock (watcherLock) if (inboxWatcher is not null) return;
+        FileSystemWatcher? watcher = null;
+        var kept = false;
         try
         {
             if (!Directory.Exists(cloudFolder)) return;
-            var watcher = new FileSystemWatcher(cloudFolder, InboxFilePattern)
+            var created = watcher = new FileSystemWatcher(cloudFolder, InboxFilePattern)
             {
                 NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size,
             };
+            var failed = false;
             void OnInboxEvent(string? name)
             {
                 if (IsInboxFileName(name)) ScheduleDebouncedSync(immediate: false);
             }
-            watcher.Created += (_, e) => OnInboxEvent(e.Name);
-            watcher.Changed += (_, e) => OnInboxEvent(e.Name);
-            watcher.Renamed += (_, e) => { if (IsInboxFileName(e.Name) || IsInboxFileName(e.OldName)) ScheduleDebouncedSync(immediate: false); };
-            watcher.Error += (_, _) =>
+            created.Created += (_, e) => OnInboxEvent(e.Name);
+            created.Changed += (_, e) => OnInboxEvent(e.Name);
+            created.Renamed += (_, e) => { if (IsInboxFileName(e.Name) || IsInboxFileName(e.OldName)) ScheduleDebouncedSync(immediate: false); };
+            created.Error += (_, _) =>
             {
-                try { watcher.Dispose(); } catch { }
-                if (ReferenceEquals(inboxWatcher, watcher)) inboxWatcher = null;
+                lock (watcherLock)
+                {
+                    failed = true;
+                    if (ReferenceEquals(inboxWatcher, created)) inboxWatcher = null;
+                }
+                Release(created);
             };
-            watcher.EnableRaisingEvents = true;
-            inboxWatcher = watcher;
+            created.EnableRaisingEvents = true;
+            TestWatcherCreated?.Invoke(created);
+            // 만드는 동안 위젯이 닫혔을 수 있다. Dispose도 같은 잠금에서 꺼내므로 어느 쪽이 먼저든 감시기가 남지 않는다.
+            lock (watcherLock)
+            {
+                if (!disposed && !failed) { inboxWatcher = created; kept = true; }
+            }
         }
         catch { }
+        finally { if (!kept && watcher is not null) Release(watcher); }
+    }
+
+    static void Release(FileSystemWatcher watcher)
+    {
+        try { watcher.EnableRaisingEvents = false; } catch { }
+        watcher.Dispose();
     }
 
     bool FilesChangedSinceLastSync()
@@ -401,7 +442,9 @@ sealed class TodoCloudSync : IDisposable
         disposed = true;
         lifetime.Cancel();
         lock (debounceLock) { debounceTimer?.Dispose(); debounceTimer = null; }
-        inboxWatcher?.Dispose(); inboxWatcher = null;
+        FileSystemWatcher? watcher;
+        lock (watcherLock) { watcher = inboxWatcher; inboxWatcher = null; }
+        if (watcher is not null) Release(watcher);
         gate.Dispose();
         lifetime.Dispose();
     }

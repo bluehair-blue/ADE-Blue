@@ -31,7 +31,7 @@ export function checkDiskFreeSpace(targetDir,{statfs=fs.statfsSync}={}){
   return {status:WARN,detail:`${dir}: 여유 용량 확인 실패 (${error.message})`};
  }
 }
-const run=(command,args)=>{const result=spawnSync(command,args,{encoding:'utf8',windowsHide:true,timeout:15000});return {ok:result.status===0,out:`${result.stdout??''}${result.stderr??''}`.trim()};};
+const run=(command,args,env)=>{const result=spawnSync(command,args,{encoding:'utf8',windowsHide:true,timeout:15000,...(env?{env}:{})});return {ok:result.status===0,out:`${result.stdout??''}${result.stderr??''}`.trim()};};
 const firstLine=text=>String(text).split(/\r?\n/).find(Boolean)??'';
 
 // 경로의 사용자 이름과 홈 폴더를 가린다. --report에 쓴다.
@@ -95,7 +95,7 @@ export async function collect({live=false}={}){
  if(settings.skillsDir)add(fs.existsSync(settings.skillsDir)?OK:WARN,'공용 스킬(skillsDir)',settings.skillsDir+(fs.existsSync(settings.skillsDir)?'':' (없음)'));
  add(OK,'모델 추가 파일',settings.modelsFile??'없음(Pi 내장 목록만)');
  if(settings.routing.agyFirst){
-  const {agyExecutable}=await import('./agy-cli.mjs'),agy=agyExecutable({configured:settings.agyExe}),version=agy&&run(agy,['--version']);
+  const {agyExecutable,agyEnvironment}=await import('./agy-cli.mjs'),agy=agyExecutable({configured:settings.agyExe}),version=agy&&run(agy,['--version'],agyEnvironment());
   add(version?.ok?OK:WARN,'AGY 먼저(routing.agyFirst)',!agy?'실행 파일 없음(기존 연결로 보냄)':version.ok?`${agy} ${firstLine(version.out)}`:`${agy} 실행 실패: ${firstLine(version.out)}`,version?.ok?undefined:'AGY CLI를 설치하거나 settings.json의 agyExe에 실행 파일 경로를 적으세요.');
   // ADE는 Google 자격 변수를 빼고 AGY를 띄우지만, gcloud가 사용자 폴더에 둔 기본 자격 파일은 AGY가 스스로 찾을 수 있다.
   const gcloudDefault=process.env.APPDATA&&path.join(process.env.APPDATA,'gcloud','application_default_credentials.json');

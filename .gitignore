@@ -9,6 +9,8 @@
 /app-*/
 /src/bin/
 /src/obj/
+/src/runner/bin/
+/src/runner/obj/
 
 # 의존성과 비밀 값
 node_modules/

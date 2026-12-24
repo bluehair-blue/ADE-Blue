@@ -147,7 +147,7 @@ export async function sessionPage(t, {
   }, theme);
 
   const projects = [
-    { id: 'p0', name: 'AdeNext', path: '/projects/AdeNext' },
+    { id: 'p0', name: 'AdeBlue', path: '/projects/AdeBlue' },
     { id: 'p1', name: 'Image Studio', path: '/projects/images' },
   ];
   const main = id => ({ id: 'm-' + id, projectId: id, name: '메인', provider: 'gpt', model: models.gpt, role: 'main', external: true, externalConnected: true, status: 'running' });

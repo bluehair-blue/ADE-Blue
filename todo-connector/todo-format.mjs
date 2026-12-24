@@ -84,7 +84,7 @@ function renderProcessedRequests(processedRequests) {
 
 const INBOX_GUIDE_LINES = [
   '## 요청함 작성 안내 (Claude → 위젯)',
-  '- 같은 폴더에 `ADE Next 요청함.json`으로 쓴다. 파일 수정 도구가 없으면 기존 `ADE Next 요청함.json`을 휴지통으로 보낸 뒤 새로 만든다(이미 처리된 요청은 빼고 새 요청만 담아도 되고, `id`는 날짜·시각을 넣어 매번 새로 짓는다).',
+  '- 같은 폴더에 `ADE Blue 요청함.json`으로 쓴다. 파일 수정 도구가 없으면 기존 `ADE Blue 요청함.json`을 휴지통으로 보낸 뒤 새로 만든다(이미 처리된 요청은 빼고 새 요청만 담아도 되고, `id`는 날짜·시각을 넣어 매번 새로 짓는다).',
   '- `op`는 `complete`·`add`·`update`를 쓰고, `target.action`에는 위 목록의 할 일 문구를 그대로 복사한다.',
   '- 완료 예: `{"schemaVersion":1,"requests":[{"id":"req-20261214-1200-01","op":"complete","target":{"project":"프로젝트명","action":"위 목록 문구 그대로"}}]}`',
   '- 추가·수정: `add`는 `item:{project,action,status,reason}`, `update`는 `target:{project,action}` + `patch:{action,status,reason}` 형식을 쓴다.',
@@ -95,7 +95,7 @@ export function renderTodo(todo, { publishedAt, now = null, processedRequests = 
   const at = Date.parse(publishedAt);
   const ago = now !== null && Number.isFinite(at) ? ` (${Math.max(0, Math.round((now - at) / 60000))}분 전)` : '';
   const lines = [
-    "# ADE Next 위젯의 '오늘의 할 일'",
+    "# ADE Blue 위젯의 '오늘의 할 일'",
     `할 일을 만든 시각: ${todo.reviewedAt ?? '알 수 없음'} · 올린 시각: ${publishedAt}${ago}`,
     "status: 다음=다음 작업, 확인 필요=사용자 결정 필요, 막힘=진행 불가, 검토 필요=불확실. 사용자의 PC가 Claude Code·Pi·AGY 작업 기록으로 30분마다 다시 만든다.",
   ];

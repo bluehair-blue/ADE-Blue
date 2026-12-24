@@ -6,7 +6,11 @@ import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {execFileSync} from 'node:child_process';
 import {Markdown,setCapabilityOverrides,getOsc8LinkAtColumn,stripTerminalSequences} from '@earendil-works/pi-tui';
-import {createPiFileLinks,piFileTarget} from '../src/pi-file-links.mjs';
+import {InteractiveMode,SessionManager,SettingsManager} from '@earendil-works/pi-coding-agent';
+import {createPiFileLinks,piFileTarget,withPiFileLinks} from '../src/pi-file-links.mjs';
+
+// Pi 콘솔이 실제로 쓰는 링크 판정. 화면은 만들지 않고 테마 메서드가 읽는 것만 준다.
+const consoleLinks=(Mode,cwd)=>Object.assign(Object.create(Mode.prototype),{runtimeHost:{session:{settingsManager:SettingsManager.inMemory({}),sessionManager:SessionManager.inMemory(cwd)}}}).getMarkdownThemeWithSettings();
 
 test('Pi renders clickable labels for Windows project files without changing message or code examples',t=>{
  const cwd=fs.mkdtempSync(path.join(os.tmpdir(),'ade file links '));
@@ -32,7 +36,7 @@ test('Pi renders clickable labels for Windows project files without changing mes
  const notes=path.join(cwd,'notes.md');fs.writeFileSync(notes,'');
  assert.equal(piFileTarget('notes.md:10',cwd),'vscode://file'+pathToFileURL(notes).pathname+':10');
  assert.equal(piFileTarget('mailto:someone@example.org',cwd),undefined);
- const identity=s=>s, theme=new Proxy({}, {get:(_,key)=>key==='highlightCode'||key==='codeBlockIndent'?undefined:identity});
+ const identity=s=>s, {resolveLink,showLinkUrls}=consoleLinks(withPiFileLinks(InteractiveMode),cwd), theme=new Proxy({resolveLink,showLinkUrls}, {get:(own,key)=>key in own?own[key]:key==='highlightCode'||key==='codeBlockIndent'?undefined:identity});
  setCapabilityOverrides({hyperlinks:true});
  t.after(()=>setCapabilityOverrides({}));
  const component=new Markdown(source,0,0,theme,undefined,{transform:s=>transform(s,{messageType:'assistant'})});
@@ -43,6 +47,26 @@ test('Pi renders clickable labels for Windows project files without changing mes
   assert.ok(row,label);
   assert.equal(getOsc8LinkAtColumn(row,0),url);
  }
+});
+
+test('the Pi console opens the VS Code links ADE makes and keeps the ADE file rules for links outside the transform',t=>{
+ const cwd=fs.mkdtempSync(path.join(os.tmpdir(),'ade console links '));
+ t.after(()=>fs.rmSync(cwd,{recursive:true,force:true}));
+ fs.writeFileSync(path.join(cwd,'작업.md'),'');
+ const own=piFileTarget('작업.md:7',cwd),pi=consoleLinks(InteractiveMode,cwd),ade=consoleLinks(withPiFileLinks(InteractiveMode),cwd);
+ // Pi가 vscode 주소를 직접 받기 시작하면 이 단언이 깨진다. 그때 withPiFileLinks를 지운다.
+ assert.equal(pi.resolveLink(own),undefined);
+ assert.equal(ade.resolveLink(own),own);
+ for(const href of ['vscode://file/'+path.join(cwd,'없음.md'),'vscode://file//host/share/a.md',own+'?windowId=_blank','vscode://file/%','vscode://command/workbench.action.terminal.new','vscode://ms-vscode.x/run','javascript:alert(1)','missing.md'])assert.equal(ade.resolveLink(href),undefined,href);
+ for(const href of ['https://example.org/a','mailto:a@example.org'])assert.equal(ade.resolveLink(href),href);
+ // 실행 파일은 바로 열지 않고 든 폴더를 연다. 한글 이름은 Windows Terminal이 여는 모양(풀어 쓴 글자)이어야 한다.
+ fs.mkdirSync(path.join(cwd,'도구'));const tool=path.join(cwd,'도구','실행.exe');fs.writeFileSync(tool,'');fs.writeFileSync(path.join(cwd,'도구','그림.png'),'');
+ for(const href of ['도구/실행.exe',pathToFileURL(tool).href]){
+  assert.match(pi.resolveLink(href),/\.exe$/,'Pi만으로는 실행 파일이 바로 열린다');
+  assert.equal(ade.resolveLink(href),piFileTarget('도구',cwd),href);
+ }
+ assert.equal(ade.resolveLink('작업.md:7'),own);
+ assert.ok(ade.resolveLink('도구/그림.png').endsWith('/도구/그림.png'));
 });
 
 test('Windows resolves file links with Korean names to the original path',{skip:process.platform!=='win32'},t=>{

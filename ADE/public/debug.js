@@ -1,4 +1,6 @@
 import './ui-theme.js';
+import { createNoticeController } from './ui-notice.js';
+import { copyTextVerified, markCopyButtonFeedback } from './ui-clipboard.js';
 import { decorateWorkspace } from './monitor-icons.js';
 import { patchHTML } from './ui-interaction.js';
 import { installClientDebug, api } from './client-debug.js';
@@ -12,7 +14,7 @@ const $$ = s => [...document.querySelectorAll(s)];
 const html = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 
 let activeTab = 'logs';
-let records = [], selected = null, selectedKey = '', truncated = false, ticket = 0, noticeTimer, payloadController;
+let records = [], selected = null, selectedKey = '', truncated = false, ticket = 0, payloadController;
 let historyEvents = [], eventsBefore = null, eventsHasMore = false, eventsTicket = 0;
 
 const time = r => r.at || r.timestamp || r.time || '';
@@ -28,12 +30,10 @@ function text(value) {
   return typeof value === 'string' ? value : value == null ? '' : JSON.stringify(value);
 }
 
-function notice(message) {
-  $('#notice').textContent = message;
-  $('#notice').hidden = false;
-  $('#notice').classList.add('error');
-  clearTimeout(noticeTimer);
-  noticeTimer = setTimeout(() => { $('#notice').hidden = true; }, 6000);
+const noticeCtrl = createNoticeController($('#notice'));
+noticeCtrl.bindCopyEvents();
+function notice(message, isError = true) {
+  noticeCtrl.show(message, isError);
 }
 
 async function get(url, options) {
@@ -244,14 +244,24 @@ $('#refresh').onclick = () => switchTab(activeTab);
 $('#file').onchange = updateDownload;
 $('#records').onclick = e => { const row = e.target.closest('[data-record]'); if (row) selectLog(Number(row.dataset.record)); };
 $('#records').onkeydown = e => { if (['Enter', ' '].includes(e.key)) { const row = e.target.closest('[data-record]'); if (row) { e.preventDefault(); selectLog(Number(row.dataset.record)); } } };
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && noticeCtrl.isVisible()) noticeCtrl.hide();
+});
+
 $('#copy-record').onclick = async () => {
-  try {
-    await navigator.clipboard.writeText($('#record-detail').textContent);
-    $('#copy-record').textContent = '복사됨';
-    setTimeout(() => { $('#copy-record').textContent = '복사'; }, 1500);
-  } catch {
-    notice('복사하지 못했습니다.');
+  const button = $('#copy-record');
+  const raw = $('#record-detail').textContent || '';
+  if (!selected || !raw) {
+    markCopyButtonFeedback(button, false, 'EMPTY_RECORD');
+    notice({ kind: 'error', title: '복사할 기록이 없습니다.', code: 'EMPTY_RECORD' });
+    return;
   }
+  await copyTextVerified(raw, {
+    label: '선택한 기록',
+    okMessage: '선택한 기록을 복사했습니다.',
+    source: 'debug',
+    button,
+  });
 };
 $('#payload-load').onclick = async () => {
   const current = selected, p = current?.payload?.path;
@@ -264,6 +274,7 @@ $('#payload-load').onclick = async () => {
     if (selected === current) {
       $('#record-detail').textContent = JSON.stringify(value, null, 2);
       $('#record-meta').textContent = [time(current), component(current), eventName(current), '전체 기록'].filter(Boolean).join(' · ');
+      notice({ kind: 'ok', title: '전체 기록을 불러왔습니다.' });
     }
   } catch (error) {
     if (error.name !== 'AbortError') notice(error.message);

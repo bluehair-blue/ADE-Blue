@@ -14,11 +14,12 @@ export const EXIT_MISSING=3;
 const MONTHS={jan:1,feb:2,mar:3,apr:4,may:5,jun:6,jul:7,aug:8,sep:9,oct:10,nov:11,dec:12};
 const SIGNED_OUT=/not logged in|login required|authentication required|failed to authenticate|claude auth login|please run.*login/i;
 const USAGE_LINE=/^\s*(Current session|Current week\s*\(([^)]+)\))\s*:\s*(\d+(?:\.\d+)?)%\s*used(?:\s*[·•-]\s*resets?\s+(.+?))?\s*$/i;
-const WITHHELD_ENV=/^CLAUDECODE$|API_KEY|AUTH_TOKEN|ACCESS_TOKEN|SECRET|PASSWORD|CREDENTIAL|^ANTHROPIC_/i;
+const WITHHELD_ENV=/^CLAUDECODE$|API_KEY|AUTH_TOKEN|ACCESS_TOKEN|SECRET|PASSWORD|CREDENTIAL|^ANTHROPIC_|^DISABLE_AUTOUPDATER$/i;
 
-export const claudeUsageEnvironment=(base=process.env)=>Object.fromEntries(
-    Object.entries(base).filter(([key])=>!WITHHELD_ENV.test(key)),
-);
+export const claudeUsageEnvironment=(base=process.env)=>({
+    ...Object.fromEntries(Object.entries(base).filter(([key])=>!WITHHELD_ENV.test(key))),
+    DISABLE_AUTOUPDATER:'1',
+});
 
 function zonedParts(ms,timeZone){
     const parts=new Intl.DateTimeFormat('en-US',{
@@ -136,7 +137,7 @@ export function parseClaudeUsageResult(stdout,{now=new Date()}={}){
         else weeklies.push(win);
     }
 
-    // 작업 표시줄 바는 앞의 2개 창만 그리므로, 주간 창이 여럿이면 가장 빡빡한(사용률이 높은) 주간 창을 둘째 자리에 둔다.
+    // 팝업과 본체 위젯은 이 순서대로 그리므로 가장 빡빡한(사용률이 높은) 주간 창을 앞에 둔다. 작업 표시줄 막대는 라벨로 자리를 정한다.
     weeklies.sort((a,b)=>{
         if(b.usedPercent!==a.usedPercent) return b.usedPercent-a.usedPercent;
         if(a.label==='주간'&&b.label!=='주간') return -1;

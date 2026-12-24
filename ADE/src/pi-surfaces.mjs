@@ -7,7 +7,7 @@ const execute=promisify(execFile);
 const powershell=path.join(process.env.SystemRoot||'C:\\Windows','System32','WindowsPowerShell','v1.0','powershell.exe');
 const validId=id=>typeof id==='string'&&/^[a-zA-Z0-9_-]{1,64}$/.test(id);
 const validResumeKey=key=>typeof key==='string'&&/^[a-f0-9]{64}$/.test(key);
-const publicKeys=['id','label','layout','projectId','resumeKey','freshConsole','provider','model','thinkingLevel','status','createdAt','updatedAt','monitorUrl','workerId','error','awaitingNewInstruction'];
+const publicKeys=['id','label','layout','projectId','resumeKey','freshConsole','provider','model','thinkingLevel','status','createdAt','updatedAt','monitorUrl','workerId','error','awaitingNewInstruction','placement','placementReason'];
 async function read(file){try{return JSON.parse(await fs.readFile(file,'utf8'));}catch(e){if(e.code==='ENOENT')return null;throw e;}}
 let processSnapshot=null, snapshotExpires=0, snapshotTakenAt=0;
 function invalidateProcessSnapshot(){processSnapshot=null;snapshotExpires=0;snapshotTakenAt=0;}
@@ -24,7 +24,11 @@ async function alive(record){
  return (await processSnapshot).get(record.pid)===record.startedAt;
 }
 export class PiSurfaces {
- constructor({runtime,appRoot,server,node=process.execPath,launch,isAlive=alive}){Object.assign(this,{runtime,appRoot,server,node,isAlive});this.launch=launch|| (async ({args})=>{await execute(powershell,args,{windowsHide:true,timeout:45000,maxBuffer:1024*1024});});}
+ constructor({runtime,appRoot,server,node=process.execPath,launch,isAlive=alive}){Object.assign(this,{runtime,appRoot,server,node,isAlive});this.launch=launch|| (async ({action,args})=>{
+  const {stdout}=await execute(powershell,args,{windowsHide:true,timeout:45000,maxBuffer:1024*1024});
+  // 창은 앞으로 왔는데 출력만 읽지 못한 것이면 실패로 바꾸지 않는다. focused를 모르는 채로 돌려준다.
+  if(action==='focus')try{return JSON.parse(stdout);}catch{}
+ });}
  file(id){return id==='main'?path.join(this.runtime,'pi-surface.json'):path.join(this.runtime,'pi-surfaces',id+'.json');}
  async view(record,id=record.id){
   const out={id};for(const key of publicKeys)if(record[key]!==undefined)out[key]=record[key];
@@ -46,7 +50,7 @@ export class PiSurfaces {
   const args=['-NoLogo','-NoProfile','-File',path.join(this.appRoot,'scripts','Start-PiSurface.ps1'),'-AppRoot',this.appRoot,'-Runtime',this.runtime,'-Server',server,'-Node',this.node];
   if(record.id!=='main')args.push('-SurfaceId',record.id);
   if(action==='focus')args.push('-Focus');
-  else {args.push('-Layout',record.layout,'-LaunchToken',record.launchToken);for(const [key,flag] of [['projectId','Project'],['resumeKey','ResumeKey'],['provider','Provider'],['model','Model'],['thinkingLevel','Thinking'],['label','Label']])if(record[key])args.push('-'+flag,record[key]);}
+  else {args.push('-Layout',record.layout,'-LaunchToken',record.launchToken);for(const [key,flag] of [['projectId','Project'],['resumeKey','ResumeKey'],['provider','Provider'],['model','Model'],['thinkingLevel','Thinking'],['label','Label'],['callerSurfaceId','CallerSurfaceId']])if(record[key])args.push('-'+flag,record[key]);}
   return args;
  }
  async create(spec={}){
@@ -54,6 +58,7 @@ export class PiSurfaces {
   if(!['right','down','tab'].includes(spec.layout))throw Error('Layout must be right, down, or tab.');
   if(spec.projectId!==undefined&&!validId(spec.projectId))throw Error('Invalid project ID.');
   if(spec.resumeKey!==undefined&&!validResumeKey(spec.resumeKey))throw Error('Invalid resume key.');
+  if(spec.callerSurfaceId!==undefined&&!validId(spec.callerSurfaceId))throw Error('Invalid caller surface ID.');
   if(spec.provider!==undefined&&!/^[a-zA-Z0-9_-]{1,40}$/.test(String(spec.provider)))throw Error('Invalid provider.');
   if(spec.thinkingLevel!==undefined&&!['off','minimal','low','medium','high','xhigh','max'].includes(spec.thinkingLevel))throw Error('Invalid thinking level.');
   for(const key of ['label','model'])if(spec[key]!==undefined&&(typeof spec[key]!=='string'||!spec[key].length||spec[key].length>160||/[\x00-\x1f";`]/.test(spec[key])||spec[key].startsWith('-')))throw Error('Invalid '+key+'.');
@@ -64,12 +69,13 @@ export class PiSurfaces {
    let existing;for(let attempt=0;attempt<5;attempt++){try{existing=await read(file);break;}catch(error){if(!(error instanceof SyntaxError))throw error;await new Promise(resolve=>setTimeout(resolve,10));}}if(!existing)throw Error('Surface launch receipt is not readable; inspect the existing launch before retrying.');return this.view(existing);
   }throw e;}
   // Keep the receipt even when the outcome is unknown. A new ID is an explicit new launch.
-  try{await this.launch({action:'create',args:this.args(record,'create'),record:{...record}});}catch(error){const latest=await read(file);if(latest?.status==='launching'&&!latest.pid){latest.status='error';latest.error='Launch was not confirmed. Inspect the terminal before creating another surface.';await fs.writeFile(file,JSON.stringify(latest));}}finally{invalidateProcessSnapshot();}
+  try{await this.launch({action:'create',args:this.args({...record,callerSurfaceId:spec.callerSurfaceId},'create'),record:{...record}});}catch(error){const latest=await read(file);if(latest?.status==='launching'&&!latest.pid){latest.status='error';latest.error='Launch was not confirmed. Inspect the terminal before creating another surface.';await fs.writeFile(file,JSON.stringify(latest));}}finally{invalidateProcessSnapshot();}
   return this.view(await read(file));
  }
  async focus(id){
   if(!validId(id))throw Error('Invalid surface ID.');const record=await read(this.file(id));if(!record)throw Error('Surface not found.');
   if(!(await this.isAlive(record)))throw Error('Surface is closed or launch is unconfirmed. Create a new surface explicitly to reopen.');
-  await this.launch({action:'focus',args:this.args({...record,id},'focus'),record:{...record,id}});return this.view(record,id);
+  const result=await this.launch({action:'focus',args:this.args({...record,id},'focus'),record:{...record,id}});
+  return {...await this.view(record,id),...(typeof result?.focused==='boolean'?{focused:result.focused}:{})};
  }
 }

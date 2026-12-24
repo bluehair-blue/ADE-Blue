@@ -3,7 +3,7 @@ using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.Runtime.InteropServices;
 
-namespace AdeNext;
+namespace AdeBlue;
 
 sealed record TaskbarRuntimeStatus(
     bool Enabled,
@@ -16,13 +16,20 @@ sealed record TaskbarRuntimeStatus(
     int ObstacleCount,
     IReadOnlyList<TaskbarObstacle> Obstacles);
 
+enum BarPart { Name, Notice, Label, Percent, Bang, Track, Fill, Divider, Status, More }
+enum BarInk { Fg, Secondary, Muted, Progress, Attention, Track, Divider }
+
+// 막대에 놓은 요소 하나. 폭 계산, 그리기, 검사가 같은 목록을 쓴다. Box는 실제 픽셀이다.
+sealed record BarElement(BarPart Part, string Provider, string Text, Rectangle Box, BarInk Ink, bool Right = false);
+sealed record BarLayout(int LogicalWidth, IReadOnlyList<BarElement> Elements, IReadOnlyList<(Rectangle Rect, string Provider)> Blocks);
+
 sealed class TaskbarUsageBar : Form
 {
-    const int WS_EX_TOPMOST = 0x00000008;
-    const int WS_EX_TOOLWINDOW = 0x00000080;
+    internal const int WS_EX_TOPMOST = 0x00000008;
+    internal const int WS_EX_TOOLWINDOW = 0x00000080;
     const int WS_EX_LAYERED = 0x00080000;
-    const int WS_EX_NOACTIVATE = 0x08000000;
-    const int WM_MOUSEACTIVATE = 0x0021;
+    internal const int WS_EX_NOACTIVATE = 0x08000000;
+    internal const int WM_MOUSEACTIVATE = 0x0021;
     const int MA_NOACTIVATE = 3;
     const byte AC_SRC_OVER = 0x00;
     const byte AC_SRC_ALPHA = 0x01;
@@ -51,47 +58,34 @@ sealed class TaskbarUsageBar : Form
     [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr hDC, IntPtr hObject);
     [DllImport("gdi32.dll", SetLastError = true)] static extern bool DeleteObject(IntPtr hObject);
 
-    readonly string root;
-    readonly string dataDir;
     readonly bool preview;
     readonly IReadOnlyList<UsageRow> rows;
     readonly TaskbarSettings settings;
     readonly string? monitorChoice;
-    readonly Dictionary<string, string> palette;
+    readonly ThemeEngine themeEngine;
+    readonly Func<ThemeTokens> getAppTheme;
     readonly string fontFamily;
     readonly ContextMenuStrip sharedMenu;
-    readonly Func<string, string> tooltipForProvider;
-    readonly Action reloadData;
     readonly Action onRuntimeChanged;
+    // 왼쪽 클릭이 할 일 위젯을 올리거나 되돌린다. 할 일 출처가 없으면 null이고 클릭이 상세 팝업을 연다.
+    readonly Action? raiseWidget;
     readonly UsageRefresher refresher;
-    readonly ToolTip tip = new() { ShowAlways = true };
+    readonly Func<DateTimeOffset> clock;
     readonly System.Windows.Forms.Timer debounceTimer = new() { Interval = 320 };
+    readonly System.Windows.Forms.Timer hoverTimer = new(), leaveTimer = new() { Interval = 30 };
 
-    readonly Color fgColor, secondaryColor, mutedColor, progressColor, attentionColor;
-    // 투명 작업 표시줄 위에서 알파 합성되는 중립 반투명 요소(호버 알약·구분선·진행 트랙).
-    // 기본 상태의 alpha=1 채움은 육안으로 완전히 투명하면서 Win32 마우스 히트 테스트(클릭·호버·툴팁)를 전체 막대에 유지한다.
+    // 기본 상태의 alpha=1 채움은 육안으로 완전히 투명하면서 Win32 마우스 히트 테스트(클릭·호버)를 전체 막대에 유지한다.
     static readonly Color IdleHitFill = Color.FromArgb(1, 0, 0, 0);
-    static readonly Color DarkHoverFill = Color.FromArgb(26, 255, 255, 255);
-    static readonly Color DarkHoverBorder = Color.FromArgb(36, 255, 255, 255);
-    static readonly Color DarkDividerColor = Color.FromArgb(52, 255, 255, 255);
-    static readonly Color DarkTrackColor = Color.FromArgb(46, 255, 255, 255);
-    // Windows 밝은 작업 표시줄(SystemUsesLightTheme=1)에서는 어두운 잉크·트랙으로 전환해 가독성을 유지한다.
-    static readonly Color LightFgColor = Color.FromArgb(24, 28, 36);
-    static readonly Color LightSecondaryColor = Color.FromArgb(52, 60, 74);
-    static readonly Color LightMutedColor = Color.FromArgb(84, 94, 110);
-    static readonly Color LightProgressColor = Color.FromArgb(37, 99, 210);
-    static readonly Color LightAttentionColor = Color.FromArgb(180, 83, 9);
-    static readonly Color LightHoverFill = Color.FromArgb(20, 0, 0, 0);
-    static readonly Color LightHoverBorder = Color.FromArgb(32, 0, 0, 0);
-    static readonly Color LightDividerColor = Color.FromArgb(46, 0, 0, 0);
-    static readonly Color LightTrackColor = Color.FromArgb(42, 0, 0, 0);
     bool lightTaskbar;
-    Font labelFont = null!, rowFont = null!, pctFont = null!, measureLabel = null!, measureRow = null!, measurePct = null!;
+    Font textFont = null!, boldFont = null!, measureText = null!, measureBold = null!;
+    readonly Dictionary<(Font Font, string Text), int> textWidths = [];
     float scale = 1f;
 
     IReadOnlyDictionary<string, UsageReading> readings;
     IReadOnlySet<string> readErrors;
-    readonly List<(Rectangle Rect, string Provider)> providerRects = [];
+    BarLayout layout = new(0, [], []);
+    // 폭을 정한 시각으로 그린다. 그 사이 시간이 지나 상태 글자가 늘면 창보다 넓어진다.
+    DateTimeOffset arrangedAt;
     readonly List<string> textOverflow = [];
 
     TaskbarProbeWorker? probeWorker;
@@ -103,10 +97,15 @@ sealed class TaskbarUsageBar : Form
     bool appBarRegistered;
     bool appBarFullscreen;
     bool userHidden;
-    bool hovered;
-    string? hoveredProvider;
+    bool hovered, pressed;
+    Point hoverAt;
+    // 막대를 누르거나 팝업이 닫힌 뒤에는 마우스가 막대를 떠났다 돌아올 때까지 호버로 다시 열지 않는다.
+    bool hoverSpent;
+    // 메뉴를 열며 막대가 전경을 잡기 직전의 창. 우리 관제 창일 수도 있어 LastOtherForeground와 따로 둔다.
+    IntPtr foregroundBeforeBar;
+    long leftAt;
     IntPtr lastTrayHwnd;
-    TaskbarSnapshot? lastSnapshot;
+    TaskbarSnapshot? lastSnapshot, arrangedSnapshot;
     TaskbarPlacementResult lastPlacement = new(false, Rectangle.Empty, TaskbarRenderMode.Full, 0, "initializing");
     TaskbarUsagePopup? popup;
     long lastPopupClosedTick;
@@ -115,10 +114,15 @@ sealed class TaskbarUsageBar : Form
     // 논리 픽셀 기준 치수. 48px 작업 표시줄 안에서 위아래 4px 여유를 두어 40px 알약 형태로 앉힌다.
     const int LogicalBarHeight = 40;
     const int LogicalMargin = 8;
-    const int LogicalBarWidth = 34;
+    const int GaugeWidth = 34;
+    const int SideGap = 12;
+    // 이보다 낮으면 두 줄의 행간이 4px 아래로 줄어 한 줄로 놓는다.
+    const int TwoRowMinHeight = 34;
+    const int LeaveCloseMs = 300;
 
     protected override bool ShowWithoutActivation => true;
 
+    // 맨 위에 두는 것은 스타일로만 한다. WinForms의 TopMost 속성은 창이 보일 때마다 포커스를 줘, 우리 프로세스가 전경이면 막대가 전경을 빼앗는다.
     protected override CreateParams CreateParams
     {
         get
@@ -131,67 +135,61 @@ sealed class TaskbarUsageBar : Form
     }
 
     internal bool UserHidden => userHidden;
+    // 마지막으로 전경이던 다른 프로세스의 창. 훅은 우리가 일으킨 변경을 건너뛰므로, 전경을 돌려줄 때는 직접 적는다.
+    internal IntPtr LastOtherForeground { get; private set; } = TaskbarHost.GetForegroundWindow();
+    internal void NoteForeground(IntPtr window)
+    {
+        if (TaskbarHost.GetWindowThreadProcessId(window, out var pid) != 0 && pid != Environment.ProcessId) LastOtherForeground = window;
+    }
+    // 전경이 이 막대면 막대가 메뉴를 열기 전에 쓰던 창을 답한다. 막대는 키를 받아 쓰지 않는다. 팝업이 막 닫혔으면 전경이 아직 비어 있을 수 있다.
+    internal IntPtr UsedWindow(IntPtr foreground) => foreground == Handle ? foregroundBeforeBar : foreground == IntPtr.Zero ? LastOtherForeground : foreground;
     internal TaskbarRenderMode CurrentMode => lastPlacement.Mode;
     internal int VisibleProviderCount => lastPlacement.VisibleProviderCount;
     internal IReadOnlyList<string> PreviewTextOverflow => textOverflow;
+    internal BarLayout LastLayout => layout;
+    internal TaskbarPlacementResult Placement => lastPlacement;
 
     internal TaskbarUsageBar(
-        string root,
-        string dataDir,
+        UsageRefresher refresher,
         IReadOnlyList<UsageRow> rows,
         IReadOnlyDictionary<string, UsageReading> initialReadings,
         IReadOnlySet<string> initialReadErrors,
         TaskbarSettings settings,
         string? monitorChoice,
-        Dictionary<string, string> palette,
+        ThemeEngine themeEngine,
+        Func<ThemeTokens> getAppTheme,
         string fontFamily,
         ContextMenuStrip sharedMenu,
-        Func<string, string> tooltipForProvider,
-        Action reloadData,
         Action onRuntimeChanged,
         bool preview = false,
         float previewScale = 1f,
         TaskbarRenderMode previewMode = TaskbarRenderMode.Full,
-        int? previewVisibleProviders = null)
+        int? previewVisibleProviders = null,
+        Func<DateTimeOffset>? clock = null,
+        Action? raiseWidget = null)
     {
-        this.root = root;
-        this.dataDir = dataDir;
+        this.raiseWidget = raiseWidget;
+        this.clock = clock ?? (() => DateTimeOffset.Now);
+        this.refresher = refresher;
         this.preview = preview;
         this.rows = rows;
         this.readings = initialReadings;
         this.readErrors = initialReadErrors;
         this.settings = settings;
         this.monitorChoice = monitorChoice;
-        this.palette = palette;
+        this.themeEngine = themeEngine;
+        this.getAppTheme = getAppTheme;
         this.fontFamily = fontFamily;
         this.sharedMenu = sharedMenu;
-        this.tooltipForProvider = tooltipForProvider;
-        this.reloadData = reloadData;
         this.onRuntimeChanged = onRuntimeChanged;
-        refresher = new(root, dataDir);
-        // 팝업이 닫힌 뒤에 새로고침이 끝나도 최신 사용량 파일을 UI 스레드에서 즉시 다시 읽는다.
-        if (!preview) refresher.RefreshCompleted += _ =>
-        {
-            if (IsDisposed || !IsHandleCreated) return;
-            try { BeginInvoke((Action)(() => { if (!IsDisposed) { try { reloadData(); } catch { } } })); }
-            catch (InvalidOperationException) { }
-        };
-
-        fgColor = Oklch.Parse(palette["foreground"]);
-        secondaryColor = Oklch.Parse(palette["secondary"]);
-        mutedColor = Oklch.Parse(palette["muted"]);
-        progressColor = Oklch.Parse(palette["progress"]);
-        attentionColor = Oklch.Parse(palette["attention"]);
-
-        Text = "ADE Next 사용량";
+        Text = "ADE Blue 사용량";
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
-        TopMost = !preview;
         StartPosition = FormStartPosition.Manual;
         AutoScaleMode = AutoScaleMode.None;
         DoubleBuffered = true;
         BackColor = Color.Black;
-        ForeColor = fgColor;
+        ForeColor = themeEngine.Resolve(ThemeMode.Dark).TaskbarFg;
 
         var screen = preview ? WidgetScreen.Pick(null) : WidgetScreen.Pick(monitorChoice);
         ApplyScale(preview ? previewScale : screen.Scale);
@@ -199,9 +197,7 @@ sealed class TaskbarUsageBar : Form
         if (preview)
         {
             var count = Math.Clamp(previewVisibleProviders ?? rows.Count, 1, Math.Max(1, rows.Count));
-            var width = MeasureLogicalWidth(previewMode, count);
-            lastPlacement = new(true, new Rectangle(0, 0, S(width), S(LogicalBarHeight)), previewMode, count, null);
-            ClientSize = lastPlacement.Bounds.Size;
+            PlacePreview(previewMode, count, LogicalBarHeight);
             return;
         }
 
@@ -210,9 +206,16 @@ sealed class TaskbarUsageBar : Form
         debounceTimer.Tick += (_, _) => { debounceTimer.Stop(); TriggerProbe(); };
 
         MouseEnter += (_, _) => { hovered = true; Cursor = Cursors.Hand; Redraw(); };
-        MouseLeave += (_, _) => { hovered = false; hoveredProvider = null; Cursor = Cursors.Default; Redraw(); };
-        MouseMove += (_, e) => UpdateHoverTooltip(e.Location);
+        MouseLeave += (_, _) => { hovered = false; hoverTimer.Stop(); if (!sharedMenu.Visible) hoverSpent = false; Cursor = Cursors.Default; Redraw(); };
+        // 메뉴가 막대를 덮어도 떠났다는 알림이 오고, 그 뒤 정말 떠날 때는 오지 않는다. 메뉴가 닫힐 때 마우스 자리로 가린다.
+        sharedMenu.Closed += (_, _) => { if (!Bounds.Contains(Cursor.Position)) hoverSpent = false; };
+        MouseMove += (_, _) => WaitForHover(Cursor.Position);
+        hoverTimer.Tick += (_, _) => { hoverTimer.Stop(); if (popup is null) OpenPopup(); };
+        leaveTimer.Tick += (_, _) => CloseWhenLeft();
         MouseDown += OnBarMouseDown;
+        MouseUp += OnBarMouseUp;
+        // 누른 채 Alt+Tab 등으로 마우스를 놓치면 떼는 알림이 오지 않는다.
+        MouseCaptureChanged += (_, _) => pressed = false;
 
         // 숨긴 채 핸들을 만들어 AppBar 콜백과 TaskbarCreated를 수신할 수 있게 준비한다.
         CreateControl();
@@ -222,19 +225,25 @@ sealed class TaskbarUsageBar : Form
         probeWorker.RequestProbe(screen, appBarFullscreen, resetCache: true);
     }
 
+    internal void PlacePreview(TaskbarRenderMode mode, int count, int logicalH)
+    {
+        arrangedAt = clock();
+        lastPlacement = new(true, new Rectangle(0, 0, S(Compose(mode, count, logicalH, arrangedAt).LogicalWidth), S(logicalH)), mode, count, null);
+        ClientSize = lastPlacement.Bounds.Size;
+    }
+
     int S(int logical) => (int)Math.Round(logical * scale, MidpointRounding.AwayFromZero);
 
     void ApplyScale(float factor)
     {
-        Font[] old = [labelFont, rowFont, pctFont, measureLabel, measureRow, measurePct];
+        Font[] old = [textFont, boldFont, measureText, measureBold];
         scale = factor;
-        Font Make(float px, FontStyle style, float f) => new(fontFamily, MathF.Floor(px * f), style, GraphicsUnit.Pixel);
-        labelFont = Make(12, FontStyle.Bold, scale);
-        rowFont = Make(11, FontStyle.Regular, scale);
-        pctFont = Make(11, FontStyle.Bold, scale);
-        measureLabel = Make(12, FontStyle.Bold, 1f);
-        measureRow = Make(11, FontStyle.Regular, 1f);
-        measurePct = Make(11, FontStyle.Bold, 1f);
+        Font Make(FontStyle style, float f) => new(fontFamily, MathF.Floor(12 * f), style, GraphicsUnit.Pixel);
+        textFont = Make(FontStyle.Regular, scale);
+        boldFont = Make(FontStyle.Bold, scale);
+        measureText = Make(FontStyle.Regular, 1f);
+        measureBold = Make(FontStyle.Bold, 1f);
+        textWidths.Clear();
         foreach (var f in old) f?.Dispose();
     }
 
@@ -269,6 +278,8 @@ sealed class TaskbarUsageBar : Form
 
         if (eventType == TaskbarHost.EVENT_SYSTEM_FOREGROUND)
         {
+            // 위젯을 떼고 붙이는 동안 바탕화면이 잠깐 전경이었다는 알림도 온다. 지금도 전경인 창만 기억한다.
+            if (hwnd == TaskbarHost.GetForegroundWindow()) LastOtherForeground = hwnd;
             if (Visible && lastTrayHwnd != IntPtr.Zero && !appBarFullscreen && lastPlacement.Visible)
                 TaskbarHost.KeepZOrderAboveTaskbar(Handle, lastTrayHwnd);
             ScheduleDebouncedProbe();
@@ -300,8 +311,9 @@ sealed class TaskbarUsageBar : Form
     {
         userHidden = !userHidden;
         if (userHidden) ClosePopup();
-        if (lastSnapshot is not null) ApplySnapshot(lastSnapshot);
-        else TriggerProbe();
+        if (arrangedSnapshot is not null) Arrange(arrangedSnapshot);
+        // 마지막 결과가 실패였으면 다시 켜도 숨은 채라, 다음 주기를 기다리지 않고 바로 확인한다.
+        if (!userHidden && !lastPlacement.Visible) TriggerProbe();
     }
 
     internal void UpdateUsage(IReadOnlyDictionary<string, UsageReading> nextReadings, IReadOnlySet<string> nextErrors)
@@ -309,8 +321,9 @@ sealed class TaskbarUsageBar : Form
         readings = nextReadings;
         readErrors = nextErrors;
         popup?.UpdateUsage(nextReadings, nextErrors);
+        // 새 프로브가 아니므로 실패 횟수를 세지 않고, 마지막 배치에 쓴 결과로 다시 놓는다.
+        if (arrangedSnapshot is not null) Arrange(arrangedSnapshot);
         if (preview) { Invalidate(); return; }
-        if (lastSnapshot is not null) ApplySnapshot(lastSnapshot);
         ScheduleDebouncedProbe();
         Redraw();
     }
@@ -339,32 +352,36 @@ sealed class TaskbarUsageBar : Form
         catch (InvalidOperationException) { }
     }
 
-    void ApplySnapshot(TaskbarSnapshot snapshot)
+    internal void ApplySnapshot(TaskbarSnapshot snapshot)
     {
+        using var perf = StallProbe.Measure("ApplySnapshot");
         lastSnapshot = snapshot;
         lastTrayHwnd = snapshot.TaskbarHwnd;
         EnsureExplorerHook(snapshot.TaskbarHwnd);
 
         // UIA 일시 실패 1회에는 이전 정상 배치를 유지하고, 2회 연속 실패할 때만 숨긴다.
-        if (snapshot.TaskbarVisible && !snapshot.FullscreenActive)
+        if (snapshot.TaskbarVisible && !snapshot.FullscreenActive && !snapshot.ExplorerLayoutReliable)
         {
-            if (snapshot.ExplorerLayoutReliable) consecutiveUnreliableProbes = 0;
-            else if (++consecutiveUnreliableProbes < 2 && lastPlacement.Visible) return;
+            if (++consecutiveUnreliableProbes < 2 && lastPlacement.Visible) return;
         }
         else consecutiveUnreliableProbes = 0;
+        Arrange(snapshot);
+    }
 
-        var screen = WidgetScreen.Pick(monitorChoice);
-        var scaleChanged = Math.Abs(screen.Scale - scale) > 0.001f;
-        if (scaleChanged) ApplyScale(screen.Scale);
-        var nextLightTaskbar = IsSystemLightTaskbar();
+    void Arrange(TaskbarSnapshot snapshot)
+    {
+        arrangedSnapshot = snapshot;
+        var nextScale = preview ? scale : WidgetScreen.Pick(monitorChoice).Scale;
+        var scaleChanged = Math.Abs(nextScale - scale) > 0.001f;
+        if (scaleChanged) ApplyScale(nextScale);
+        var nextLightTaskbar = preview ? lightTaskbar : IsSystemLightTaskbar();
         var themeChanged = nextLightTaskbar != lightTaskbar;
         lightTaskbar = nextLightTaskbar;
 
         var barHeightPx = Math.Min(S(LogicalBarHeight), Math.Max(20, snapshot.TaskbarRect.Height - S(6)));
-        var fullWidthPx = S(MeasureLogicalWidth(TaskbarRenderMode.Full, rows.Count));
-        var compactWidths = new int[rows.Count];
-        for (var c = 1; c <= rows.Count; c++)
-            compactWidths[c - 1] = S(MeasureLogicalWidth(TaskbarRenderMode.Compact, c));
+        var logicalH = (int)Math.Round(barHeightPx / scale);
+        arrangedAt = clock();
+        int WidthPx(TaskbarRenderMode mode, int count) => S(Compose(mode, count, logicalH, arrangedAt).LogicalWidth);
 
         var request = new TaskbarPlacementRequest(
             TaskbarRect: snapshot.TaskbarRect,
@@ -377,25 +394,29 @@ sealed class TaskbarUsageBar : Form
             OffsetPx: S(settings.Offset),
             MarginPx: S(LogicalMargin),
             BarHeightPx: barHeightPx,
-            FullWidthPx: fullWidthPx,
-            CompactWidthsByCount: compactWidths,
+            FullWidthPx: WidthPx(TaskbarRenderMode.Full, rows.Count),
+            CompactWidthsByCount: Enumerable.Range(1, rows.Count).Select(count => WidthPx(TaskbarRenderMode.Compact, count)).ToArray(),
             Obstacles: snapshot.Obstacles,
             ExplorerLayoutReliable: snapshot.ExplorerLayoutReliable,
-            CurrentBounds: lastPlacement.Visible ? Bounds : null,
+            CurrentBounds: lastPlacement.Visible ? (preview ? lastPlacement.Bounds : Bounds) : null,
             CurrentMode: lastPlacement.Visible ? lastPlacement.Mode : null,
-            CurrentVisibleCount: lastPlacement.Visible ? lastPlacement.VisibleProviderCount : 0);
+            CurrentVisibleCount: lastPlacement.Visible ? lastPlacement.VisibleProviderCount : 0,
+            MinimalWidthPx: logicalH < TwoRowMinHeight ? 0 : WidthPx(TaskbarRenderMode.Minimal, 1));
 
         var result = TaskbarLayout.Solve(request);
         var boundsChanged = Bounds != result.Bounds || result.Visible != lastPlacement.Visible ||
             result.Mode != lastPlacement.Mode || result.VisibleProviderCount != lastPlacement.VisibleProviderCount;
         lastPlacement = result;
+        if (preview) return;
 
         if (!result.Visible)
         {
             hovered = false;
-            hoveredProvider = null;
-            ClosePopup();
-            if (Visible) Hide();
+            hoverTimer.Stop();
+            // 이미 숨은 막대의 주기 점검은 메뉴로 연 팝업을 건드리지 않는다. 자동 숨김 작업 표시줄은 마우스가 팝업으로 옮겨 가면 내려가므로 그때도 남긴다.
+            if (Visible && result.HiddenReason != "taskbar-hidden") ClosePopup();
+            if (Visible) { ReturnForeground(Handle, foregroundBeforeBar); Hide(); }
+            hoverSpent = false;
         }
         else
         {
@@ -415,6 +436,7 @@ sealed class TaskbarUsageBar : Form
             {
                 TaskbarHost.KeepZOrderAboveTaskbar(Handle, snapshot.TaskbarHwnd);
             }
+            popup?.Follow(scale, result.Bounds, WidgetScreen.Pick(monitorChoice).WorkArea);
         }
 
         // runtime.json은 실제 배치·표시 상태나 장애물 구간이 바뀔 때만 갱신한다.
@@ -433,23 +455,45 @@ sealed class TaskbarUsageBar : Form
 
     void OnBarMouseDown(object? sender, MouseEventArgs e)
     {
+        hoverTimer.Stop();
+        hoverSpent = true;
         if (e.Button == MouseButtons.Right)
         {
             ClosePopup();
+            if (TaskbarHost.GetForegroundWindow() is var before && before != Handle) foregroundBeforeBar = before;
             // 컨텍스트 메뉴는 명시적 우클릭 시에만 포그라운드를 잡아 바깥 클릭 닫힘이 정상 동작하게 한다.
             TaskbarHost.SetForegroundWindow(Handle);
             sharedMenu.Show(Cursor.Position);
             return;
         }
         if (e.Button != MouseButtons.Left) return;
-        if (popup is not null && !popup.IsDisposed)
+        if (raiseWidget is not null) { pressed = true; return; }
+        if (popup is { Pinned: true })
         {
             ClosePopup();
             return;
         }
         // 팝업이 방금 Deactivate로 닫힌 직후(250ms 이내)의 막대 클릭은 닫기 의도로 보고 다시 열지 않는다.
-        if (Environment.TickCount64 - lastPopupClosedTick < 250) return;
-        OpenPopup();
+        if (popup is null && Environment.TickCount64 - lastPopupClosedTick < 250) return;
+        ShowDetail();
+    }
+
+    // 뗄 때 처리해 누른 채 막대를 벗어나면 취소되게 한다. 뗀 뒤에도 마지막 입력은 우리 것이라 활성화가 허용된다.
+    void OnBarMouseUp(object? sender, MouseEventArgs e)
+    {
+        if (e.Button != MouseButtons.Left || !pressed) return;
+        pressed = false;
+        if (!ClientRectangle.Contains(e.Location)) return;
+        // 팝업을 먼저 닫아 쓰던 창에 전경을 돌려준다. 그래야 위젯이 되돌아갈 창을 바로 기억한다.
+        ClosePopup();
+        raiseWidget?.Invoke();
+    }
+
+    // 메뉴나 클릭으로 연 팝업은 포커스를 줘서 고정한다. 호버로 이미 열려 있으면 그 팝업을 고정한다.
+    internal void ShowDetail()
+    {
+        if (popup is null) OpenPopup();
+        popup?.Pin();
     }
 
     void OpenPopup()
@@ -457,29 +501,68 @@ sealed class TaskbarUsageBar : Form
         if (rows.Count == 0) return;
         var screen = WidgetScreen.Pick(monitorChoice);
         popup = new TaskbarUsagePopup(
-            rows, readings, readErrors, refresher, reloadData,
-            () => { lastPopupClosedTick = Environment.TickCount64; popup = null; },
-            palette, fontFamily, scale, Bounds, screen.WorkArea);
+            rows, readings, readErrors, refresher, OnPopupClosing,
+            getAppTheme(), fontFamily, scale, Bounds, screen.WorkArea, clock: clock);
         popup.Show();
-        TaskbarHost.SetForegroundWindow(popup.Handle);
-        popup.Activate();
+        leftAt = 0;
+        leaveTimer.Start();
     }
 
-    void ClosePopup()
+    // 마우스가 Windows 호버 시간만큼 한자리에 머물면 연다. WinForms의 MouseHover는 그 설정을 따르지 않고 100ms쯤에 온다.
+    void WaitForHover(Point at)
     {
-        if (popup is null) return;
-        var p = popup;
+        if (popup is not null || pressed || hoverSpent) return;
+        var still = SystemInformation.MouseHoverSize;
+        if (hoverTimer.Enabled && Math.Abs(at.X - hoverAt.X) <= still.Width / 2 && Math.Abs(at.Y - hoverAt.Y) <= still.Height / 2) return;
+        hoverAt = at;
+        hoverTimer.Stop();
+        hoverTimer.Interval = Math.Max(1, SystemInformation.MouseHoverTime);
+        hoverTimer.Start();
+    }
+
+    // 막대와 팝업 사이의 틈에는 우리 창이 없어 떠났다는 알림을 믿을 수 없다. 호버로 연 동안에만 마우스 자리를 직접 읽는다.
+    void CloseWhenLeft()
+    {
+        if (popup is null || popup.Pinned) { leaveTimer.Stop(); return; }
+        if (TaskbarLayout.InHoverZone(Cursor.Position, Bounds, popup.Bounds)) { leftAt = 0; return; }
+        if (leftAt == 0) leftAt = Environment.TickCount64;
+        else if (Environment.TickCount64 - leftAt >= LeaveCloseMs) ClosePopup();
+    }
+
+    internal void NotifyAppThemeChanged(ThemeTokens next)
+    {
+        if (IsDisposed) return;
+        // 작업 표시줄 막대는 SystemUsesLightTheme을 유지(Mode Source Decoupling)하되,
+        // 열린 상세 팝업은 앱 테마를 즉시 동기화하고 작업 표시줄 시스템 테마 변동도 함께 재점검한다.
+        if (popup is not null && !popup.IsDisposed) popup.ApplyTheme(next);
+        if (!preview)
+        {
+            var nextLightTaskbar = IsSystemLightTaskbar();
+            if (nextLightTaskbar != lightTaskbar)
+            {
+                lightTaskbar = nextLightTaskbar;
+                Redraw();
+            }
+        }
+    }
+
+    void ClosePopup() => popup?.Close();
+
+    void OnPopupClosing()
+    {
+        if (popup is not { } closing) return;
         popup = null;
-        if (!p.IsDisposed) p.Close();
+        leaveTimer.Stop();
+        lastPopupClosedTick = Environment.TickCount64;
+        hoverSpent = Bounds.Contains(Cursor.Position);
+        ReturnForeground(closing.Handle, UsedWindow(closing.ForegroundBefore));
     }
 
-    void UpdateHoverTooltip(Point pt)
+    // 전경인 우리 창을 닫거나 숨기기 전에 부른다. 그대로 닫으면 Windows가 같은 입력 큐의 앞선 창에 전경을 주는데,
+    // 바탕화면에 붙은 위젯이 그 큐에 있어 보이지 않는 위젯이 키보드를 쥔다.
+    internal void ReturnForeground(IntPtr own, IntPtr before = default)
     {
-        var hit = providerRects.FirstOrDefault(t => t.Rect.Contains(pt)).Provider;
-        if (hit == hoveredProvider) return;
-        hoveredProvider = hit;
-        if (hit is not null) tip.SetToolTip(this, tooltipForProvider(hit) + "\n클릭: 상세·새로고침 · 오른쪽 클릭: 메뉴");
-        else tip.SetToolTip(this, "클릭: 사용량 상세·새로고침 · 오른쪽 클릭: 메뉴");
+        if (TaskbarHost.GetForegroundWindow() == own) NoteForeground(TaskbarHost.ReturnForeground(own, before, LastOtherForeground));
     }
 
     protected override void OnDpiChanged(DpiChangedEventArgs e)
@@ -489,15 +572,7 @@ sealed class TaskbarUsageBar : Form
         TriggerProbe(resetCache: true);
     }
 
-    static bool IsSystemLightTaskbar()
-    {
-        try
-        {
-            using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
-            return key?.GetValue("SystemUsesLightTheme") is int v && v != 0;
-        }
-        catch { return false; }
-    }
+    static bool IsSystemLightTaskbar() => ThemeEngine.IsSystemTaskbarLight();
 
     protected override void WndProc(ref Message m)
     {
@@ -525,39 +600,149 @@ sealed class TaskbarUsageBar : Form
         base.WndProc(ref m);
     }
 
-    internal int MeasureLogicalWidth(TaskbarRenderMode mode, int visibleCount)
+    // 요소의 자리를 논리 픽셀로 정하고 P()로 한 번만 키운다.
+    internal BarLayout Compose(TaskbarRenderMode mode, int visibleCount, int logicalH, DateTimeOffset now)
     {
-        if (rows.Count == 0 || visibleCount <= 0) return 0;
-        var showCount = Math.Min(visibleCount, rows.Count);
-        using var bmp = new Bitmap(1, 1);
-        using var g = Graphics.FromImage(bmp);
-        var total = 6; // 좌우 외부 패딩 (3 + 3)
+        var elements = new List<BarElement>();
+        var blocks = new List<(Rectangle, string)>();
+        var showCount = Math.Clamp(visibleCount, 0, rows.Count);
+        if (showCount == 0) return new(0, elements, blocks);
+        var oneRow = logicalH < TwoRowMinHeight;
+        var showSide = mode == TaskbarRenderMode.Full || (mode == TaskbarRenderMode.Compact && !oneRow);
+        var pitch = (logicalH - 6) / 2;
+        var numberW = TextWidth("100%", measureBold);
+        var hidden = rows.Count - showCount;
+        var hiddenUrgent = rows.Skip(showCount).Any(row => IsUrgent(row, now));
+        var x = 3;
+
         for (var i = 0; i < showCount; i++)
         {
-            total += MeasureProviderLogicalWidth(g, rows[i], mode);
-            if (i < showCount - 1) total += 9; // 구분선 + 좌우 간격
+            var row = rows[i];
+            var start = x;
+            readings.TryGetValue(row.Id, out var reading);
+            var readError = readErrors.Contains(row.Id);
+            var hasWindows = reading is { Windows.Length: > 0 };
+            var notice = hasWindows ? UsageState.NoticeOf(reading, readError, now) : UsageNotice.None;
+
+            void Add(BarPart part, string text, int ex, int ey, int ew, int eh, BarInk ink, bool right = false)
+                => elements.Add(new(part, row.Id, text, P(ex, ey, ew, eh), ink, right));
+            // 경고는 20% 미만이라 "9.5%"까지도 "100%"보다 좁다. 느낌표가 칸의 남는 자리에 들어간다.
+            void AddPercent(UsageWindow? window, int ex, int ey, int ew, int eh, bool right)
+            {
+                var tone = window is null ? UsageTone.Reset : UsageState.ToneOf(reading!, window, now);
+                var text = tone == UsageTone.Reset ? UsageState.UnknownText : TaskbarLayout.FormatPercent(TaskbarLayout.RemainingPercent(window!.UsedPercent));
+                Add(BarPart.Percent, text, ex, ey, ew, eh, tone switch { UsageTone.Low => BarInk.Attention, UsageTone.Normal => BarInk.Fg, _ => BarInk.Muted }, right);
+                if (tone != UsageTone.Low) return;
+                var textW = TextWidth(text, measureBold);
+                Add(BarPart.Bang, "!", right ? ex + ew - textW - 6 : ex + textW + 2, ey, 6, eh, BarInk.Attention);
+            }
+            void AddGauge(UsageWindow? window, int gx, int gy)
+            {
+                var track = P(gx, gy, GaugeWidth, 4);
+                elements.Add(new(BarPart.Track, row.Id, "", track, BarInk.Track));
+                if (window is null) return;
+                var tone = UsageState.ToneOf(reading!, window, now);
+                var fillW = UsageState.GaugeFill(track.Width, TaskbarLayout.RemainingPercent(window.UsedPercent), tone);
+                if (fillW > 0) elements.Add(new(BarPart.Fill, row.Id, "", track with { Width = fillW }, tone switch { UsageTone.Low => BarInk.Attention, UsageTone.Normal => BarInk.Progress, _ => BarInk.Muted }));
+            }
+
+            var word = UsageState.NoticeWord(notice);
+            var wordInk = UsageState.NeedsAction(notice) ? BarInk.Attention : BarInk.Muted;
+            var nameW = TextWidth(row.Label, measureBold);
+            var wordW = Enum.GetValues<UsageNotice>().Max(kind => TextWidth(UsageState.NoticeWord(kind), measureText));
+            x += 8;
+            if (oneRow)
+            {
+                Add(BarPart.Name, row.Label, x, 0, nameW + 2, logicalH, BarInk.Secondary);
+                x += nameW;
+                if (word.Length > 0) { Add(BarPart.Notice, word, x + 5, 0, wordW + 2, logicalH, wordInk); x += 5 + wordW; }
+            }
+            else
+            {
+                // 상태 글자가 붙어도 폭이 변하지 않게 두 글자 자리를 늘 확보한다.
+                nameW = Math.Max(nameW, wordW);
+                Add(BarPart.Name, row.Label, x, word.Length > 0 ? 3 : 2, nameW + 2, word.Length > 0 ? pitch : logicalH - 4, BarInk.Secondary);
+                if (word.Length > 0) Add(BarPart.Notice, word, x, 3 + pitch, nameW + 2, pitch, wordInk);
+                x += nameW;
+            }
+            x += 7;
+
+            if (!hasWindows)
+            {
+                var status = TaskbarLayout.EmptyStatusText(reading, readError);
+                var statusW = TextWidth(status, measureText);
+                Add(BarPart.Status, status, x, 0, statusW + 2, logicalH, UsageState.EmptyNeedsAction(reading, readError) ? BarInk.Attention : BarInk.Muted);
+                var usualW = Math.Max(TextWidth("5h", measureText), TextWidth("주", measureText)) + 4 + numberW + (mode == TaskbarRenderMode.Full ? 5 + GaugeWidth : 0);
+                x += oneRow ? statusW : Math.Max(statusW, usualW);
+            }
+            else
+            {
+                var slots = UsageState.SlotsOf(reading!, now);
+                var side = slots.Side;
+                var unseen = !showSide && side is not null ? [side.Window!, .. slots.Extra] : slots.Extra;
+                if (!showSide) side = null;
+                hidden += unseen.Count;
+                hiddenUrgent |= unseen.Any(window => UsageState.ToneOf(reading!, window, now) == UsageTone.Low);
+                if (oneRow)
+                {
+                    foreach (var slot in side is null ? slots.Rows : [.. slots.Rows, side])
+                    {
+                        var labelW = TextWidth(slot.Label, measureText);
+                        Add(BarPart.Label, slot.Label, x, 0, labelW + 2, logicalH, BarInk.Muted);
+                        AddPercent(slot.Window, x + labelW + 3, 0, numberW + 2, logicalH, right: false);
+                        x += labelW + 3 + numberW + 6;
+                    }
+                    x -= 6;
+                }
+                else
+                {
+                    var labelW = slots.Rows.Max(slot => TextWidth(slot.Label, measureText));
+                    var rowH = slots.Rows.Count == 1 ? logicalH - 6 : pitch;
+                    for (var r = 0; r < slots.Rows.Count; r++)
+                    {
+                        var y = 3 + r * rowH;
+                        Add(BarPart.Label, slots.Rows[r].Label, x, y, labelW + 2, rowH, BarInk.Muted);
+                        AddPercent(slots.Rows[r].Window, x + labelW + 4, y, numberW + 2, rowH, right: true);
+                        if (mode == TaskbarRenderMode.Full) AddGauge(slots.Rows[r].Window, x + labelW + 4 + numberW + 5, y + Math.Max(2, (rowH - 4) / 2 + 1));
+                    }
+                    x += labelW + 4 + numberW + (mode == TaskbarRenderMode.Full ? 5 + GaugeWidth : 0);
+                    if (side is not null)
+                    {
+                        x += SideGap;
+                        var sideW = Math.Max(TextWidth(side.Label, measureText), numberW);
+                        Add(BarPart.Label, side.Label, x, 3, sideW + 2, pitch, BarInk.Muted);
+                        AddPercent(side.Window, x, 3 + pitch, sideW + 2, pitch, right: false);
+                        x += sideW;
+                    }
+                }
+            }
+            x += 8;
+            blocks.Add((P(start, 0, x - start, logicalH), row.Id));
+            if (i < showCount - 1)
+            {
+                Add(BarPart.Divider, "", x + 4, 8, 1, Math.Max(8, logicalH - 16), BarInk.Divider);
+                x += 9;
+            }
         }
-        if (showCount < rows.Count)
-            total += 6 + MeasureText(g, $"+{rows.Count - showCount}", measureRow) + 6;
-        return total;
+
+        if (hidden > 0)
+        {
+            var more = $"+{hidden}";
+            var moreW = TextWidth(more, measureText);
+            elements.Add(new(BarPart.More, "", more, P(x + 6, 0, moreW + 2, logicalH), hiddenUrgent ? BarInk.Attention : BarInk.Muted));
+            x += 6 + moreW + 6;
+        }
+        return new(x + 3, elements, blocks);
     }
 
-    int MeasureProviderLogicalWidth(Graphics g, UsageRow row, TaskbarRenderMode mode)
+    // 막대에 보였다면 주황으로 그렸을 것이 있는지.
+    bool IsUrgent(UsageRow row, DateTimeOffset now)
     {
         readings.TryGetValue(row.Id, out var reading);
-        var labelW = MeasureText(g, row.Label, measureLabel);
-        var windows = reading?.Windows ?? [];
-        if (windows.Length == 0)
-        {
-            var statusW = MeasureText(g, TaskbarLayout.EmptyStatusText(reading, readErrors.Contains(row.Id)), measureRow);
-            return 8 + labelW + 7 + statusW + 8;
-        }
-        var maxWinLabelW = 0;
-        foreach (var w in windows.Take(2))
-            maxWinLabelW = Math.Max(maxWinLabelW, MeasureText(g, TaskbarLayout.ShortWindowLabel(w.Label), measureRow));
-        var pctW = MeasureText(g, "100%", measurePct);
-        var barW = mode == TaskbarRenderMode.Full ? 5 + LogicalBarWidth : 0;
-        return 8 + labelW + 7 + maxWinLabelW + 4 + pctW + barW + 8;
+        var readError = readErrors.Contains(row.Id);
+        if (reading is not { Windows.Length: > 0 }) return UsageState.EmptyNeedsAction(reading, readError);
+        return UsageState.NeedsAction(UsageState.NoticeOf(reading, readError, now)) ||
+            reading.Windows.Any(window => UsageState.ToneOf(reading, window, now) == UsageTone.Low);
     }
 
     void Redraw()
@@ -571,15 +756,18 @@ sealed class TaskbarUsageBar : Form
     {
         Alignment = right ? StringAlignment.Far : StringAlignment.Near,
         LineAlignment = StringAlignment.Center,
-        Trimming = StringTrimming.EllipsisCharacter,
-        FormatFlags = StringFormatFlags.NoWrap | StringFormatFlags.MeasureTrailingSpaces
+        // 글자 칸이 행보다 조금 높아도 잉크는 행 안에 들어간다. 잘라 내면 받침과 획이 사라진다.
+        FormatFlags = StringFormatFlags.NoWrap | StringFormatFlags.MeasureTrailingSpaces | StringFormatFlags.NoClip
     };
 
-    static int MeasureText(Graphics g, string text, Font font)
+    int TextWidth(string text, Font font)
     {
+        if (textWidths.TryGetValue((font, text), out var known)) return known;
+        using var bmp = new Bitmap(1, 1);
+        using var g = Graphics.FromImage(bmp);
         g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
         using var fmt = CreateTextFormat(right: false);
-        return (int)Math.Ceiling(g.MeasureString(text, font, int.MaxValue, fmt).Width);
+        return textWidths[(font, text)] = (int)Math.Ceiling(g.MeasureString(text, font, int.MaxValue, fmt).Width);
     }
 
     internal Bitmap RenderSurface(int width, int height, bool? hoverOverride = null, bool? lightTaskbarOverride = null)
@@ -637,19 +825,11 @@ sealed class TaskbarUsageBar : Form
     void RenderContent(Graphics g, int width, int height, bool isHovered, bool isLightTaskbar)
     {
         g.SmoothingMode = SmoothingMode.AntiAlias;
-        g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-        providerRects.Clear();
         textOverflow.Clear();
 
-        var curFg = isLightTaskbar ? LightFgColor : fgColor;
-        var curSecondary = isLightTaskbar ? LightSecondaryColor : secondaryColor;
-        var curMuted = isLightTaskbar ? LightMutedColor : mutedColor;
-        var curProgress = isLightTaskbar ? LightProgressColor : progressColor;
-        var curAttention = isLightTaskbar ? LightAttentionColor : attentionColor;
-        var curHoverFill = isLightTaskbar ? LightHoverFill : DarkHoverFill;
-        var curHoverBorder = isLightTaskbar ? LightHoverBorder : DarkHoverBorder;
-        var curDivider = isLightTaskbar ? LightDividerColor : DarkDividerColor;
-        var curTrack = isLightTaskbar ? LightTrackColor : DarkTrackColor;
+        var tbTokens = themeEngine.Resolve(isLightTaskbar ? ThemeMode.Light : ThemeMode.Dark);
+        var curHoverFill = tbTokens.TaskbarHoverFill;
+        var curHoverBorder = tbTokens.TaskbarHoverBorder;
 
         var pillRect = new Rectangle(0, 0, width - 1, height - 1);
         using (var bgBrush = new SolidBrush(isHovered ? curHoverFill : IdleHitFill))
@@ -662,103 +842,41 @@ sealed class TaskbarUsageBar : Form
             g.DrawPath(pen, borderPath);
         }
 
-        if (rows.Count == 0) return;
-        var mode = lastPlacement.Mode;
-        var showCount = Math.Clamp(lastPlacement.VisibleProviderCount > 0 ? lastPlacement.VisibleProviderCount : rows.Count, 1, rows.Count);
-        var now = DateTimeOffset.Now;
-        var logicalH = (int)Math.Round(height / scale);
-        var x = 3;
+        var showCount = lastPlacement.VisibleProviderCount > 0 ? lastPlacement.VisibleProviderCount : rows.Count;
+        layout = Compose(lastPlacement.Mode, showCount, (int)Math.Round(height / scale), arrangedAt);
+        foreach (var element in layout.Elements) DrawElement(g, element, tbTokens);
+    }
 
-        for (var i = 0; i < showCount; i++)
+    internal static Color InkColor(BarInk ink, ThemeTokens tokens) => ink switch
+    {
+        BarInk.Fg => tokens.TaskbarFg,
+        BarInk.Secondary => tokens.TaskbarSecondary,
+        BarInk.Muted => tokens.TaskbarMuted,
+        BarInk.Progress => tokens.TaskbarProgress,
+        BarInk.Attention => tokens.TaskbarAttention,
+        BarInk.Track => tokens.TaskbarTrack,
+        _ => tokens.TaskbarDivider
+    };
+
+    internal void DrawElement(Graphics g, BarElement element, ThemeTokens tokens)
+    {
+        var color = InkColor(element.Ink, tokens);
+        var box = element.Box;
+        if (element.Part is BarPart.Track or BarPart.Fill or BarPart.Divider)
         {
-            var row = rows[i];
-            var blockW = MeasureProviderLogicalWidth(g, row, mode);
-            var blockRect = P(x, 0, blockW, logicalH);
-            providerRects.Add((blockRect, row.Id));
-
-            readings.TryGetValue(row.Id, out var reading);
-            var hasErr = readErrors.Contains(row.Id);
-            var warned = TaskbarLayout.IsProviderWarned(reading, hasErr, now);
-
-            var labelW = MeasureText(g, row.Label, measureLabel);
-            DrawLine(g, row.Label, labelFont, measureLabel, warned ? curAttention : curSecondary, new Rectangle(x + 8, 2, labelW + 2, logicalH - 4));
-
-            var dataX = x + 8 + labelW + 7;
-            var windows = reading?.Windows ?? [];
-            if (windows.Length == 0)
-            {
-                var statusText = TaskbarLayout.EmptyStatusText(reading, hasErr);
-                var statusW = blockW - (dataX - x) - 6;
-                DrawLine(g, statusText, rowFont, measureRow, warned ? curAttention : curMuted, new Rectangle(dataX, 2, Math.Max(10, statusW), logicalH - 4));
-            }
-            else
-            {
-                var shownWindows = windows.Take(2).ToArray();
-                var maxWinLabelW = shownWindows.Max(w => MeasureText(g, TaskbarLayout.ShortWindowLabel(w.Label), measureRow));
-                var pctW = MeasureText(g, "100%", measurePct);
-                var rowH = shownWindows.Length == 1 ? logicalH - 6 : (logicalH - 6) / 2;
-                var startY = 3;
-
-                for (var wi = 0; wi < shownWindows.Length; wi++)
-                {
-                    var win = shownWindows[wi];
-                    var ry = startY + wi * rowH;
-                    var rem = TaskbarLayout.RemainingPercent(win.UsedPercent);
-                    var winAttn = TaskbarLayout.IsWindowAttention(reading, hasErr, rem, now);
-                    var shortLabel = TaskbarLayout.ShortWindowLabel(win.Label);
-                    var pctText = TaskbarLayout.FormatPercent(rem);
-
-                    DrawLine(g, shortLabel, rowFont, measureRow, curMuted, new Rectangle(dataX, ry, maxWinLabelW + 2, rowH));
-                    DrawLine(g, pctText, pctFont, measurePct, winAttn ? curAttention : curFg, new Rectangle(dataX + maxWinLabelW + 4, ry, pctW + 2, rowH), right: true);
-
-                    if (mode == TaskbarRenderMode.Full)
-                    {
-                        var barX = dataX + maxWinLabelW + 4 + pctW + 5;
-                        var barRect = P(barX, ry + Math.Max(2, (rowH - 4) / 2), LogicalBarWidth, 4);
-                        using (var track = new SolidBrush(curTrack)) g.FillRectangle(track, barRect);
-                        var fillW = (int)Math.Round(barRect.Width * rem / 100.0);
-                        if (fillW > 0)
-                        {
-                            using var fill = new SolidBrush(winAttn ? curAttention : curProgress);
-                            g.FillRectangle(fill, barRect.X, barRect.Y, fillW, barRect.Height);
-                        }
-                    }
-                }
-            }
-
-            x += blockW;
-            if (i < showCount - 1)
-            {
-                var divRect = P(x + 4, 8, 1, Math.Max(8, logicalH - 16));
-                using var divBrush = new SolidBrush(curDivider);
-                g.FillRectangle(divBrush, divRect);
-                x += 9;
-            }
+            Widget.FillRule(g, color, box.X, box.Y, box.Width, box.Height);
+            return;
         }
-
-        if (showCount < rows.Count)
-        {
-            var more = $"+{rows.Count - showCount}";
-            var moreW = MeasureText(g, more, measureRow) + 4;
-            DrawLine(g, more, rowFont, measureRow, curMuted, new Rectangle(x + 4, 2, moreW, logicalH - 4));
-        }
+        var font = element.Part is BarPart.Name or BarPart.Percent or BarPart.Bang ? boldFont : textFont;
+        g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+        using var fmt = CreateTextFormat(element.Right);
+        if (preview && g.MeasureString(element.Text, font, int.MaxValue, fmt).Width is var drawn && drawn > box.Width + 1)
+            textOverflow.Add($"폭 {drawn:0.#}>{box.Width}: {element.Text}");
+        using var brush = new SolidBrush(color);
+        g.DrawString(element.Text, font, brush, box, fmt);
     }
 
     Rectangle P(int x, int y, int w, int h) => new(S(x), S(y), S(x + w) - S(x), S(y + h) - S(y));
-
-    void DrawLine(Graphics g, string text, Font font, Font measureFont, Color color, Rectangle logical, bool right = false)
-    {
-        var rect = P(logical.X, logical.Y, logical.Width, logical.Height);
-        using var fmt = CreateTextFormat(right);
-        if (preview)
-        {
-            var drawn = g.MeasureString(text, font, int.MaxValue, fmt);
-            if (drawn.Height > rect.Height + 2) textOverflow.Add($"높이 {drawn.Height:0.#}>{rect.Height}: {text}");
-            else if (drawn.Width > rect.Width + 1 && MeasureText(g, text, measureFont) <= logical.Width) textOverflow.Add($"폭 {drawn.Width:0.#}>{rect.Width}: {text}");
-        }
-        using var brush = new SolidBrush(color);
-        g.DrawString(text, font, brush, rect, fmt);
-    }
 
     static GraphicsPath RoundedPath(Rectangle rect, int radius)
     {
@@ -777,14 +895,14 @@ sealed class TaskbarUsageBar : Form
         if (disposing)
         {
             ClosePopup();
-            refresher.Dispose();
             debounceTimer.Dispose();
+            hoverTimer.Dispose();
+            leaveTimer.Dispose();
             probeWorker?.Dispose();
             if (fgEventHook != IntPtr.Zero) { TaskbarHost.UnhookWinEvent(fgEventHook); fgEventHook = IntPtr.Zero; }
             if (objEventHook != IntPtr.Zero) { TaskbarHost.UnhookWinEvent(objEventHook); objEventHook = IntPtr.Zero; }
             if (appBarRegistered && IsHandleCreated) { TaskbarHost.UnregisterAppBarCallback(Handle); appBarRegistered = false; }
-            tip.Dispose();
-            foreach (var f in new[] { labelFont, rowFont, pctFont, measureLabel, measureRow, measurePct }) f?.Dispose();
+            foreach (var f in new[] { textFont, boldFont, measureText, measureBold }) f?.Dispose();
         }
         base.Dispose(disposing);
     }

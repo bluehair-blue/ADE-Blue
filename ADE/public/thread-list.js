@@ -1,5 +1,5 @@
 // 왼쪽 탐색 열(.master-pane): 날짜 구획별 세션 토글 트리(Map 행 재사용), 하위 참여 펼침, [파일] 모드 폴더 트리.
-import { statusMark } from './monitor-icons.js';
+import { statusMark, uiIcon } from './monitor-icons.js';
 import { artifactIcon, artifactLabel } from './artifact-icons.js';
 import { THREAD_ERAS, threadEra, threadRowTime, sessionWait, threadSummaryParts } from './monitor-data.js';
 
@@ -10,6 +10,30 @@ const stamp = v => { const t = Date.parse(v); return Number.isFinite(t) ? t : 0;
 function setText(el, value) {
   const text = String(value ?? '');
   if (el && el.textContent !== text) el.textContent = text;
+}
+
+function setAttr(el, name, value) {
+  const next = String(value ?? '');
+  if (el && el.getAttribute(name) !== next) el.setAttribute(name, next);
+}
+
+function setData(el, key, value) {
+  const next = String(value ?? '');
+  if (el && el.dataset[key] !== next) el.dataset[key] = next;
+}
+
+function setHidden(el, flag) {
+  const next = Boolean(flag);
+  if (el && el.hidden !== next) el.hidden = next;
+}
+
+function setClass(el, value) {
+  if (el && el.className !== value) el.className = value;
+}
+
+function setTitle(el, value) {
+  const next = String(value ?? '');
+  if (el && el.title !== next) el.title = next;
 }
 
 function glyphClass(status) {
@@ -43,9 +67,9 @@ function updateCopyBadge(el, { pendingCount = 0, done = false, alwaysShowCount =
   if (pendingCount > 0) {
     const label = alwaysShowCount || pendingCount > 1 ? `미복사 ${pendingCount}` : '미복사';
     const html = `<span class="badge-dot" aria-hidden="true"></span>${esc(label)}`;
-    el.className = 'copy-badge is-pending';
-    el.title = `직접 복사해야 하는 명령 ${pendingCount}건이 남아 있습니다`;
-    el.hidden = false;
+    setClass(el, 'copy-badge is-pending');
+    setTitle(el, `직접 복사해야 하는 명령 ${pendingCount}건이 남아 있습니다`);
+    setHidden(el, false);
     if (el._html !== html) {
       el._html = html;
       el.innerHTML = html;
@@ -54,16 +78,16 @@ function updateCopyBadge(el, { pendingCount = 0, done = false, alwaysShowCount =
   }
   if (done) {
     const html = '<span class="badge-check" aria-hidden="true">✓</span>복사됨';
-    el.className = 'copy-badge is-done';
-    el.title = '안내된 명령을 모두 복사했습니다';
-    el.hidden = false;
+    setClass(el, 'copy-badge is-done');
+    setTitle(el, '안내된 명령을 모두 복사했습니다');
+    setHidden(el, false);
     if (el._html !== html) {
       el._html = html;
       el.innerHTML = html;
     }
     return;
   }
-  el.hidden = true;
+  setHidden(el, true);
 }
 
 export function createThreadList({
@@ -81,6 +105,7 @@ export function createThreadList({
   onLoadMore,
   onNavigateFolder,
   onOpenFile,
+  onOpenFileMenu,
 }) {
   const itemNodes = new Map();
   const sessionNodes = new Map();
@@ -143,7 +168,26 @@ export function createThreadList({
     group.querySelector('.session-row')?.focus();
   });
 
+  function fileTargetFromRow(row) {
+    if (!row) return null;
+    if (row.dataset.projectPick) return { projectId: row.dataset.projectPick, path: '' };
+    if (row.dataset.projectId && row.dataset.file !== undefined) {
+      return { projectId: row.dataset.projectId, path: row.dataset.file };
+    }
+    return null;
+  }
+
   fileListEl.addEventListener('click', event => {
+    const menuBtn = event.target.closest('.row-menu-btn');
+    if (menuBtn) {
+      event.preventDefault();
+      event.stopPropagation();
+      const wrap = menuBtn.closest('.file-row-wrap');
+      const row = wrap?.querySelector('.file-row');
+      const target = fileTargetFromRow(row);
+      if (target) onOpenFileMenu?.({ target, anchorEl: menuBtn, byKeyboard: event.detail === 0 });
+      return;
+    }
     const row = event.target.closest('.file-row');
     if (!row) return;
     if (row.dataset.projectPick) {
@@ -154,7 +198,26 @@ export function createThreadList({
       onNavigateFolder?.(row.dataset.projectId, row.dataset.file);
       return;
     }
-    onOpenFile?.(row.dataset.projectId, row.dataset.file);
+    onOpenFile?.(row.dataset.projectId, row.dataset.file, row);
+  });
+
+  fileListEl.addEventListener('contextmenu', event => {
+    if (event.shiftKey || !getSelection().isCollapsed) return;
+    const row = event.target.closest('.file-row');
+    const target = fileTargetFromRow(row);
+    if (!target) return;
+    event.preventDefault();
+    const byKeyboard = event.button !== 2 || (event.clientX === 0 && event.clientY === 0);
+    onOpenFileMenu?.({ target, anchorEl: row, x: byKeyboard ? null : event.clientX, y: byKeyboard ? null : event.clientY, byKeyboard });
+  });
+
+  fileListEl.addEventListener('keydown', event => {
+    if (!(event.shiftKey && event.key === 'F10')) return;
+    const row = event.target.closest('.file-row');
+    const target = fileTargetFromRow(row);
+    if (!target) return;
+    event.preventDefault();
+    onOpenFileMenu?.({ target, anchorEl: row, byKeyboard: true });
   });
 
   fileUpBtn.addEventListener('click', () => {
@@ -189,6 +252,17 @@ export function createThreadList({
       </button>
       <div class="sub-list" hidden></div>
     `;
+    node._refs = {
+      rowBtn: node.querySelector('.thread-row'),
+      glyph: node.querySelector('.status-glyph'),
+      titleEl: node.querySelector('.row-title'),
+      copyBadge: node.querySelector('.row-top > .copy-badge'),
+      timeEl: node.querySelector('.row-time'),
+      metaEl: node.querySelector('.row-meta'),
+      liveEl: node.querySelector('.row-live'),
+      errEl: node.querySelector('.row-err'),
+      subList: node.querySelector('.sub-list'),
+    };
     itemNodes.set(id, node);
     return node;
   }
@@ -217,6 +291,16 @@ export function createThreadList({
       </button>
       <div id="${panelId}" class="session-children" role="group" aria-labelledby="${titleId}" hidden></div>
     `;
+    const rowBtn = node.querySelector('.session-row');
+    node._refs = {
+      rowBtn,
+      glyph: rowBtn.querySelector('.status-glyph'),
+      titleEl: rowBtn.querySelector('.session-title'),
+      timeEl: rowBtn.querySelector('.row-time'),
+      metaEl: rowBtn.querySelector('.session-meta'),
+      copyBadge: rowBtn.querySelector('.session-head-sub > .copy-badge'),
+      childrenEl: node.querySelector('.session-children'),
+    };
     sessionNodes.set(key, node);
     return node;
   }
@@ -280,17 +364,16 @@ export function createThreadList({
     node.classList.toggle('selected', selected);
     node.classList.toggle('unread', Boolean(thread.unread && !running));
     node.classList.toggle('session-leaf', leaf);
-    node.dataset.status = status;
-    node.dataset.kind = thread.kind || 'instruction';
+    setData(node, 'status', status);
+    setData(node, 'kind', thread.kind || 'instruction');
     const pendingCount = isThreadUncopied(thread) ? Number(thread.uncopiedCommands) || 0 : 0;
     const copyDone = isThreadCopyDone(thread);
-    node.dataset.copyState = pendingCount > 0 ? 'pending' : copyDone ? 'done' : '';
+    setData(node, 'copyState', pendingCount > 0 ? 'pending' : copyDone ? 'done' : '');
 
-    const rowBtn = node.querySelector('.thread-row');
-    rowBtn.setAttribute('aria-current', selected ? 'true' : 'false');
+    const { rowBtn, glyph, titleEl, copyBadge, timeEl, metaEl, liveEl, errEl, subList } = node._refs;
+    setAttr(rowBtn, 'aria-current', selected ? 'true' : 'false');
 
-    const glyph = node.querySelector('.status-glyph');
-    glyph.className = glyphClass(status);
+    setClass(glyph, glyphClass(status));
     const markHtml = statusMark(status, { remaining: wait?.fraction });
     if (glyph._markHtml !== markHtml) {
       glyph._markHtml = markHtml;
@@ -298,40 +381,36 @@ export function createThreadList({
     }
 
     const titleText = thread.title || (thread.kind === 'conversation' ? '이전 대화' : '지시 준비 중');
-    const titleEl = node.querySelector('.row-title');
     setText(titleEl, titleText);
-    titleEl.title = titleText;
+    setTitle(titleEl, titleText);
 
-    updateCopyBadge(node.querySelector('.row-top > .copy-badge'), { pendingCount, done: copyDone, alwaysShowCount: false });
-    setText(node.querySelector('.row-time'), threadRowTime(thread, now));
+    updateCopyBadge(copyBadge, { pendingCount, done: copyDone, alwaysShowCount: false });
+    setText(timeEl, threadRowTime(thread, now));
 
     const projName = !projectId && thread.projectId && leaf
       ? (projects.find(p => p.id === thread.projectId)?.name || '')
       : '';
     const metaText = threadSummaryParts(thread, { providerLabel, projectName: projName }).join(' · ');
-    setText(node.querySelector('.row-meta'), metaText);
+    setText(metaEl, metaText);
 
-    const liveEl = node.querySelector('.row-live');
-    const errEl = node.querySelector('.row-err');
     if (running) {
       const text = liveLineText(thread, { workers, activities, now });
       setText(liveEl, text);
-      liveEl.hidden = !text;
-      errEl.hidden = true;
+      setHidden(liveEl, !text);
+      setHidden(errEl, true);
     } else if (isThreadFailed(thread)) {
       const err = errorLineText(thread);
       setText(errEl, err);
-      errEl.hidden = !err;
-      liveEl.hidden = true;
+      setHidden(errEl, !err);
+      setHidden(liveEl, true);
     } else {
-      liveEl.hidden = true;
-      errEl.hidden = true;
+      setHidden(liveEl, true);
+      setHidden(errEl, true);
     }
 
-    const subList = node.querySelector('.sub-list');
     const kids = thread.children || [];
     const showSubs = kids.length > 0 && (running || selected);
-    subList.hidden = !showSubs;
+    setHidden(subList, !showSubs);
     if (showSubs) {
       let opinionIdx = 0;
       const entries = [];
@@ -368,7 +447,7 @@ export function createThreadList({
       const html = entries.map(entry => {
         const w = entry.status === 'waiting' ? sessionWait(entry, workerOf(workers, entry.workerId), now) : null;
         const active = selected && activePid === entry.id;
-        return `<button type="button" class="sub-row${active ? ' active' : ''}${entry.status === 'failed' ? ' failed' : ''}" data-thread-id="${esc(thread.id)}" data-participant-id="${esc(entry.id)}">`
+        return `<button type="button" class="sub-row${active ? ' active' : ''}${entry.status === 'failed' ? ' failed' : ''}" data-thread-id="${esc(thread.id)}" data-participant-id="${esc(entry.id)}" aria-current="${active ? 'true' : 'false'}">`
           + `<span class="${glyphClass(entry.status)}">${statusMark(entry.status, { remaining: w?.fraction })}</span>`
           + `<span class="sub-title">${esc(entry.label)}</span>`
           + `<span class="sub-tag">${esc(entry.tag)}</span>`
@@ -391,7 +470,8 @@ export function createThreadList({
     const hasSelected = group.threads.some(t => t.id === selectedId);
     const hasUnread = group.threads.some(t => t.unread && !isThreadRunning(t));
     const isFiltered = Boolean(String(query || '').trim()) || filter !== 'all';
-    const hasFocusInside = Boolean(node.querySelector('.session-children')?.contains(document.activeElement));
+    const { rowBtn, glyph, titleEl, timeEl, metaEl, copyBadge, childrenEl } = node._refs;
+    const hasFocusInside = Boolean(childrenEl?.contains(document.activeElement));
 
     const toggleMap = isFiltered ? filteredToggled : userToggled;
     const manual = toggleMap.get(group.key);
@@ -412,14 +492,12 @@ export function createThreadList({
     node.classList.toggle('expanded', expanded);
     node.classList.toggle('has-selected', hasSelected);
     node.classList.toggle('has-unread', hasUnread);
-    node.dataset.status = status;
-    node.dataset.copyState = uncopiedCount > 0 ? 'pending' : copiedCount > 0 ? 'done' : '';
+    setData(node, 'status', status);
+    setData(node, 'copyState', uncopiedCount > 0 ? 'pending' : copiedCount > 0 ? 'done' : '');
 
-    const rowBtn = node.querySelector('.session-row');
-    rowBtn.setAttribute('aria-expanded', String(expanded));
+    setAttr(rowBtn, 'aria-expanded', String(expanded));
 
-    const glyph = rowBtn.querySelector('.status-glyph');
-    glyph.className = glyphClass(status);
+    setClass(glyph, glyphClass(status));
     const markHtml = statusMark(status, { remaining: wait?.fraction });
     if (glyph._markHtml !== markHtml) {
       glyph._markHtml = markHtml;
@@ -431,14 +509,13 @@ export function createThreadList({
       || group.threads.at(-1)?.title
       || latest?.title
       || '제목 없는 세션';
-    const titleEl = rowBtn.querySelector('.session-title');
     setText(titleEl, titleText);
-    titleEl.title = titleText;
+    setTitle(titleEl, titleText);
 
     const timeRef = hasRunning
       ? (group.threads.find(isThreadRunning) || latest)
       : { startedAt: group.latestStartedAt, status };
-    setText(rowBtn.querySelector('.row-time'), threadRowTime(timeRef, now));
+    setText(timeEl, threadRowTime(timeRef, now));
 
     const projName = !projectId && latest?.projectId
       ? (projects.find(p => p.id === latest.projectId)?.name || '')
@@ -448,16 +525,15 @@ export function createThreadList({
       providerLabel(latest?.provider) || latest?.model || '',
       projName,
     ].filter(Boolean);
-    setText(rowBtn.querySelector('.session-meta'), metaParts.join(' · '));
+    setText(metaEl, metaParts.join(' · '));
 
-    updateCopyBadge(rowBtn.querySelector('.session-head-sub > .copy-badge'), {
+    updateCopyBadge(copyBadge, {
       pendingCount: uncopiedCount,
       done: uncopiedCount === 0 && copiedCount > 0,
       alwaysShowCount: true,
     });
 
-    const childrenEl = node.querySelector('.session-children');
-    childrenEl.hidden = !expanded;
+    setHidden(childrenEl, !expanded);
 
     const childNodes = group.threads.map(thread => {
       const childNode = ensureItemNode(thread.id);
@@ -512,10 +588,12 @@ export function createThreadList({
       filteredToggled.clear();
     }
     const artifactNamesByRun = new Map();
-    for (const a of artifacts || []) {
-      if (!a.runId) continue;
-      if (!artifactNamesByRun.has(a.runId)) artifactNamesByRun.set(a.runId, []);
-      artifactNamesByRun.get(a.runId).push(`${a.name || ''} ${a.path || ''}`);
+    if (q) {
+      for (const a of artifacts || []) {
+        if (!a.runId) continue;
+        if (!artifactNamesByRun.has(a.runId)) artifactNamesByRun.set(a.runId, []);
+        artifactNamesByRun.get(a.runId).push(`${a.name || ''} ${a.path || ''}`);
+      }
     }
 
     const sorted = [...threads.values()]
@@ -534,6 +612,15 @@ export function createThreadList({
     setText(countRunningEl, runningCount);
     setText(countFailedEl, failedCount);
     setText(countUncopiedEl, uncopiedCount);
+    for (const [el, val] of [
+      [countAllEl, allCount],
+      [countRunningEl, runningCount],
+      [countFailedEl, failedCount],
+      [countUncopiedEl, uncopiedCount],
+    ]) {
+      const chip = el?.closest?.('[data-filter]');
+      setData(chip, 'zero', val === 0 ? '1' : '0');
+    }
 
     const visible = filter === 'running'
       ? sorted.filter(isThreadRunning)
@@ -543,15 +630,15 @@ export function createThreadList({
           ? sorted.filter(isThreadUncopied)
           : sorted;
 
-    listEl.dataset.sessions = String(allCount);
-    listEl.dataset.liveSessions = String(runningCount);
+    setData(listEl, 'sessions', String(allCount));
+    setData(listEl, 'liveSessions', String(runningCount));
 
     const desired = [];
     const seenIds = new Set();
     const seenSessionKeys = new Set();
 
     if (!visible.length) {
-      emptyEl.textContent = q
+      setText(emptyEl, q
         ? '일치하는 지시나 대화가 없습니다'
         : filter === 'running'
           ? '진행 중인 지시가 없습니다'
@@ -559,7 +646,7 @@ export function createThreadList({
             ? '실패한 지시가 없습니다'
             : filter === 'uncopied'
               ? '복사하지 않은 명령이 있는 지시가 없습니다'
-              : 'Pi 콘솔에 지시하면 여기에 나타납니다';
+              : 'Pi 콘솔에 지시하면 여기에 나타납니다');
       desired.push(emptyEl);
     } else {
       // 같은 conversationKey의 지시들을 하나의 세션 그룹으로 묶고, 키 없는 단독 지시·이전 대화는 잎 행으로 둔다.
@@ -646,49 +733,66 @@ export function createThreadList({
   function renderFiles({ projects, activeProjectId, browseProjectId, filePath, entries, loading }) {
     const targetProject = activeProjectId || browseProjectId || '';
     const rootProjects = !activeProjectId && !!browseProjectId;
-    fileUpBtn.dataset.projectId = targetProject;
-    fileUpBtn.dataset.path = filePath || '';
-    fileUpBtn.dataset.rootProjects = rootProjects ? '1' : '0';
+    setData(fileUpBtn, 'projectId', targetProject);
+    setData(fileUpBtn, 'path', filePath || '');
+    setData(fileUpBtn, 'rootProjects', rootProjects ? '1' : '0');
+
+    const setFileListHtml = html => {
+      if (fileListEl._html !== html) {
+        fileListEl._html = html;
+        fileListEl.innerHTML = html;
+      }
+    };
 
     if (!targetProject) {
       setText(filePathEl, '모든 프로젝트');
-      fileUpBtn.disabled = true;
-      fileListEl.innerHTML = projects.map(p => (
-        `<button type="button" class="file-row" data-project-pick="${esc(p.id)}" title="${esc(p.path || p.name)}">`
+      if (!fileUpBtn.disabled) fileUpBtn.disabled = true;
+      setFileListHtml(projects.map(p => (
+        `<div class="file-row-wrap">`
+        + `<button type="button" class="file-row" data-project-pick="${esc(p.id)}" title="${esc(p.path || p.name)}">`
         + `${artifactIcon({ directory: true })}`
         + `<span class="file-name">${esc(p.name)}</span>`
         + `</button>`
-      )).join('') || '<p class="empty">등록된 프로젝트가 없습니다.</p>';
+        + `<button type="button" class="row-menu-btn" aria-label="${esc(p.name)} 파일 메뉴 열기" title="파일 메뉴 열기">${uiIcon('more')}</button>`
+        + `</div>`
+      )).join('') || '<p class="empty">등록된 프로젝트가 없습니다.</p>');
       return;
     }
 
     const proj = projects.find(p => p.id === targetProject);
     const displayPath = (!activeProjectId && proj ? `${proj.name}/` : '/') + (filePath || '');
     setText(filePathEl, displayPath);
-    fileUpBtn.disabled = !filePath && !rootProjects;
+    const upDisabled = !filePath && !rootProjects;
+    if (fileUpBtn.disabled !== upDisabled) fileUpBtn.disabled = upDisabled;
 
     if (loading) {
-      fileListEl.innerHTML = '<p class="empty">폴더를 읽는 중입니다.</p>';
+      setFileListHtml('<p class="empty">폴더를 읽는 중입니다.</p>');
       return;
     }
 
-    fileListEl.innerHTML = (entries || []).map(entry => {
+    setFileListHtml((entries || []).map(entry => {
       const dir = Boolean(entry.directory || entry.isDirectory || entry.type === 'directory');
       const rel = entry.path || [filePath, entry.name].filter(Boolean).join('/');
       const label = artifactLabel({ ...entry, directory: dir });
-      return `<button type="button" class="file-row" data-project-id="${esc(targetProject)}" data-file="${esc(rel)}" data-directory="${dir ? 'yes' : 'no'}" title="${esc(label + ' · ' + entry.name)}">`
+      const isProtected = Boolean(entry.protected);
+      const tagHtml = isProtected ? '<span class="file-row-tag" title="보호된 파일 · 위치 열기와 복사만 허용">보호</span>' : '';
+      return `<div class="file-row-wrap">`
+        + `<button type="button" class="file-row" data-project-id="${esc(targetProject)}" data-file="${esc(rel)}" data-directory="${dir ? 'yes' : 'no'}" data-protected="${isProtected ? '1' : '0'}" title="${esc(label + ' · ' + entry.name)}">`
         + `${artifactIcon({ ...entry, directory: dir })}`
         + `<span class="file-name">${esc(entry.name)}</span>`
+        + tagHtml
         + `<span class="sr-only">${esc(label)}</span>`
-        + `</button>`;
-    }).join('') || '<p class="empty">빈 폴더입니다.</p>';
+        + `</button>`
+        + `<button type="button" class="row-menu-btn" aria-label="${esc(entry.name)} 파일 메뉴 열기" title="파일 메뉴 열기">${uiIcon('more')}</button>`
+        + `</div>`;
+    }).join('') || '<p class="empty">빈 폴더입니다.</p>');
   }
 
   return {
     render(ctx) {
       const isFiles = ctx.mode === 'files';
-      listEl.hidden = isFiles;
-      filePaneEl.hidden = !isFiles;
+      setHidden(listEl, isFiles);
+      setHidden(filePaneEl, !isFiles);
       if (isFiles) renderFiles(ctx.fileState);
       else renderThreads(ctx);
     },
@@ -709,7 +813,7 @@ export function createThreadList({
             const groupThreads = [...ctx.threads.values()].filter(t => t.conversationKey === key && t.kind !== 'conversation');
             const liveThread = groupThreads.find(isThreadRunning);
             if (liveThread) {
-              setText(sNode.querySelector('.session-row .row-time'), threadRowTime(liveThread, now));
+              setText(sNode._refs.timeEl, threadRowTime(liveThread, now));
             }
           }
         }

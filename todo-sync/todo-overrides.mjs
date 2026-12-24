@@ -7,11 +7,13 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { redact } from '../ADE/src/prompt.mjs';
-import { formatKoreaIsoNow, MAX_SECTION_ACTIONS, VALID_CONFIDENCES, VALID_STATUSES, validateTodoSnapshot } from './validate-todo.mjs';
+import { formatKoreaIsoNow, MAX_SECTION_ACTIONS, normalizePathKey, VALID_CONFIDENCES, VALID_STATUSES, validateTodoSnapshot } from './validate-todo.mjs';
 
 export const OVERRIDES_FILE = 'todo-overrides.json';
-export const INBOX_FILE = 'ADE Next 요청함.json';
-const INBOX_FILE_RE = /^ade next 요청함(?: \(\d+\))?\.json$/u;
+export const REGISTERED_PROJECTS_FILE = 'ade-projects.json';
+export const INBOX_FILE = 'ADE Blue 요청함.json';
+// 클라우드의 Claude가 예전 안내대로 ADE Next 이름으로 쓴 요청도 읽는다. src/TodoCloudSync.cs와 같은 규칙이다.
+const INBOX_FILE_RE = /^ade (?:blue|next) 요청함(?: \(\d+\))?\.json$/u;
 const INBOX_MAX_FILES = 20;
 const INBOX_TRANSIENT_WINDOW_MS = 10 * 60_000;
 const STATE_LOCK_FILE = '.todo-state.lock';
@@ -41,6 +43,114 @@ export function isInboxFileName(name) {
   return INBOX_FILE_RE.test(name.normalize('NFC').toLowerCase());
 }
 
+const DUE_ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})?)?$/;
+const DUE_CONTEXT_RE = /(주말|마감|공개|까지|예정|기한|저녁|오전|오후|오늘|내일|\([월화수목금토일]\))/u;
+const NON_DEADLINE_KOREAN_RE = /^\s*(?:기준|작성|수정|갱신|생성|기록|확인됨|완료)/u;
+const NON_DATE_SUFFIX_RE = /^\s*(?:%|배|배율|확률|비율|단계|버전|승|패|회|개|장|컷|층|막|차|호|쪽|권|명|건)/u;
+const KOREAN_DATE_RE = /(?<![0-9A-Za-z._-])(?:(\d{4})년\s*)?(\d{1,2})월\s*(\d{1,2})일?(?:\s*[~\-–]\s*(?:(\d{1,2})월\s*)?(\d{1,2})일)?/gu;
+const SLASH_DATE_RE = /(?<![0-9A-Za-z._/\\-])(\d{1,2})\/(\d{1,2})(?:\s*[~\-–]\s*(?:(\d{1,2})\/)?(\d{1,2}))?(?![0-9A-Za-z./\\])/gu;
+
+function isValidCalendarDate(year, month, day) {
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return false;
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const d = new Date(Date.UTC(year, month - 1, day));
+  return d.getUTCFullYear() === year && d.getUTCMonth() === month - 1 && d.getUTCDate() === day;
+}
+
+function kstDayOrdinal(ms) {
+  const kst = new Date(ms + 9 * 3_600_000);
+  return {
+    year: kst.getUTCFullYear(),
+    month: kst.getUTCMonth() + 1,
+    day: kst.getUTCDate(),
+    ord: Math.floor(Date.UTC(kst.getUTCFullYear(), kst.getUTCMonth(), kst.getUTCDate()) / 86_400_000),
+  };
+}
+
+function ordinalOf(year, month, day) {
+  return Math.floor(Date.UTC(year, month - 1, day) / 86_400_000);
+}
+
+export function normalizeDueAt(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  const m = DUE_ISO_DATE_RE.exec(trimmed);
+  if (!m) return null;
+  const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+  if (!isValidCalendarDate(y, mo, d)) return null;
+  return trimmed;
+}
+
+// 명시적 dueAt을 1순위로 판정하고, 없을 때만 엄격한 달력 유효성 + 시간 문맥 조건을 통과한 날짜 표현으로 마감 임박 여부를 판정한다.
+export function isManualDueSoon(item, nowMs = Date.now()) {
+  const today = kstDayOrdinal(nowMs);
+  const windowStart = today.ord;
+  const windowEnd = today.ord + 1; // 오늘~내일(48h) 범위의 마감만 승격
+
+  const explicit = normalizeDueAt(item?.dueAt);
+  if (explicit) {
+    let dueOrd;
+    if (/[T ]/.test(explicit) && /(?:Z|[+-]\d{2}:\d{2})$/.test(explicit)) {
+      const parsedMs = Date.parse(explicit);
+      if (!Number.isFinite(parsedMs)) return false;
+      dueOrd = kstDayOrdinal(parsedMs).ord;
+    } else {
+      const m = DUE_ISO_DATE_RE.exec(explicit);
+      dueOrd = ordinalOf(Number(m[1]), Number(m[2]), Number(m[3]));
+    }
+    return dueOrd >= today.ord - 1 && dueOrd <= windowEnd;
+  }
+
+  const text = `${item?.action ?? ''} ${item?.reason ?? ''}`;
+  if (!text.trim()) return false;
+
+  const rangeOverlaps = (explicitYear, sMonth, sDay, eMonth, eDay) => {
+    const candidates = explicitYear ? [explicitYear] : [today.year - 1, today.year, today.year + 1];
+    for (const yr of candidates) {
+      if (!isValidCalendarDate(yr, sMonth, sDay)) continue;
+      const startOrd = ordinalOf(yr, sMonth, sDay);
+      if (!explicitYear && Math.abs(startOrd - today.ord) > 180) continue;
+      let endYear = yr;
+      if (eMonth < sMonth || (eMonth === sMonth && eDay < sDay)) endYear = yr + 1;
+      if (!isValidCalendarDate(endYear, eMonth, eDay)) continue;
+      const endOrd = ordinalOf(endYear, eMonth, eDay);
+      if (endOrd < startOrd || endOrd - startOrd > 14) continue;
+      if (startOrd <= windowEnd && endOrd >= windowStart) return true;
+    }
+    return false;
+  };
+
+  for (const m of text.matchAll(KOREAN_DATE_RE)) {
+    // "12월 19"처럼 '일'이 아예 없는 단독 표현은 제외("12월 19~20일"은 끝 '일'이 있으므로 허용).
+    if (!m[0].endsWith('일')) continue;
+    const idx = m.index ?? 0;
+    const after = text.slice(idx + m[0].length, idx + m[0].length + 14);
+    if (NON_DEADLINE_KOREAN_RE.test(after)) continue;
+    const explicitYear = m[1] ? Number(m[1]) : null;
+    const sm = Number(m[2]), sd = Number(m[3]);
+    const em = m[4] ? Number(m[4]) : sm;
+    const ed = m[5] ? Number(m[5]) : sd;
+    if (rangeOverlaps(explicitYear, sm, sd, em, ed)) return true;
+  }
+
+  for (const m of text.matchAll(SLASH_DATE_RE)) {
+    const idx = m.index ?? 0;
+    const after = text.slice(idx + m[0].length, idx + m[0].length + 14);
+    if (NON_DATE_SUFFIX_RE.test(after)) continue;
+    const before = text.slice(Math.max(0, idx - 14), idx);
+    const hasRange = Boolean(m[4]);
+    const insideParen = before.includes('(') && !before.slice(before.lastIndexOf('(')).includes(')');
+    const nearContext = DUE_CONTEXT_RE.test(after) || DUE_CONTEXT_RE.test(before);
+    // 단순 분수(1/2, 3/4) 오탐을 막기 위해 날짜 범위(12/19~20)이거나 괄호+시간 문맥/마감 단어가 붙을 때만 날짜로 인정한다.
+    if (!nearContext && !(hasRange && insideParen)) continue;
+    const sm = Number(m[1]), sd = Number(m[2]);
+    const em = m[3] ? Number(m[3]) : sm;
+    const ed = m[4] ? Number(m[4]) : sd;
+    if (rangeOverlaps(null, sm, sd, em, ed)) return true;
+  }
+  return false;
+}
+
 export function normalizeMatchText(value) {
   if (typeof value !== 'string') return '';
   return value.normalize('NFC').replace(/\s+/g, ' ').trim().toLowerCase();
@@ -49,6 +159,118 @@ export function normalizeMatchText(value) {
 export function makeItemKey(section, project, action) {
   const sec = section === 'agent' ? 'agent' : 'user';
   return `${sec}::${normalizeMatchText(project)}::${normalizeMatchText(action)}`;
+}
+
+const LOCAL_DRIVE_PATH_RE = /^[A-Za-z]:[\\/]/;
+
+export function normalizeProjectLookupKey(value) {
+  if (typeof value !== 'string') return '';
+  return value
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[\s()[\]{}_\-·.,/\\]+/g, '')
+    .trim();
+}
+
+function sanitizeRegisteredProjects(projects) {
+  if (!Array.isArray(projects)) return [];
+  const seen = new Map();
+  for (const p of projects) {
+    if (!p || typeof p !== 'object') continue;
+    const rawPath = typeof p.path === 'string' ? p.path.trim() : '';
+    if (!rawPath || !LOCAL_DRIVE_PATH_RE.test(rawPath)) continue;
+    const pathKey = normalizePathKey(rawPath);
+    if (!pathKey) continue;
+    seen.set(pathKey, {
+      id: typeof p.id === 'string' && p.id.trim() ? p.id.trim() : null,
+      name: typeof p.name === 'string' && p.name.trim() ? p.name.trim() : path.basename(rawPath),
+      path: rawPath,
+      pathKey,
+    });
+  }
+  return [...seen.values()];
+}
+
+export async function writeRegisteredProjectsCache(dataDir, projects) {
+  const clean = sanitizeRegisteredProjects(projects).map(({ id, name, path: p }) => ({ id, name, path: p }));
+  if (!dataDir || clean.length === 0) return;
+  await writeJsonAtomic(path.join(dataDir, REGISTERED_PROJECTS_FILE), {
+    schemaVersion: 1,
+    projects: clean,
+  });
+}
+
+export async function readRegisteredProjectsCache(dataDir) {
+  if (!dataDir) return [];
+  const raw = await readJsonSafe(path.join(dataDir, REGISTERED_PROJECTS_FILE));
+  return sanitizeRegisteredProjects(raw?.projects);
+}
+
+/**
+ * 수동(요청함) 할 일의 프로젝트 표기를 로컬 ADE 등록 프로젝트 경로에 안전하게 매칭한다.
+ * 외부 요청함의 원시 projectPath는 절대 받지 않으며, 등록 프로젝트 정확 일치 또는
+ * 같은 스냅샷 AI 항목의 등록 프로젝트 별칭 일치만 허용한다(모호하면 null).
+ */
+export function resolveManualProjectPath(projectName, { registeredProjects = null, snapshot = null } = {}) {
+  const query = normalizeProjectLookupKey(projectName);
+  const regList = sanitizeRegisteredProjects(registeredProjects);
+  if (!query || regList.length === 0) return { projectPath: null, source: null };
+
+  const regByPathKey = new Map(regList.map(p => [p.pathKey, p]));
+
+  const directHits = new Map();
+  for (const p of regList) {
+    const candidates = [p.name, path.basename(p.path), p.id].map(normalizeProjectLookupKey).filter(Boolean);
+    if (candidates.includes(query)) directHits.set(p.pathKey, p.path);
+  }
+  if (directHits.size === 1) return { projectPath: [...directHits.values()][0], source: 'registered' };
+  if (directHits.size > 1) return { projectPath: null, source: 'ambiguous' };
+
+  const aliasHits = new Map();
+  const allItems = [...(snapshot?.userActions ?? []), ...(snapshot?.codexActions ?? [])];
+  for (const item of allItems) {
+    if (!item || typeof item !== 'object') continue;
+    if (item.origin === 'manual' || (typeof item.id === 'string' && item.id.toLowerCase().startsWith('manual-'))) continue;
+    if (!item.projectPath || normalizeProjectLookupKey(item.project) !== query) continue;
+    const pk = normalizePathKey(item.projectPath);
+    const registered = pk ? regByPathKey.get(pk) : null;
+    if (registered) aliasHits.set(registered.pathKey, registered.path);
+  }
+  if (aliasHits.size === 1) return { projectPath: [...aliasHits.values()][0], source: 'alias' };
+  if (aliasHits.size > 1) return { projectPath: null, source: 'ambiguous' };
+
+  return { projectPath: null, source: null };
+}
+
+export function backfillManualProjectPaths(overrides, { registeredProjects = null, snapshot = null } = {}) {
+  const regList = sanitizeRegisteredProjects(registeredProjects);
+  if (!overrides?.manual?.length || regList.length === 0) return { changed: false, updatedCount: 0 };
+  const regByPathKey = new Map(regList.map(p => [p.pathKey, p]));
+  let updatedCount = 0;
+
+  for (const m of overrides.manual) {
+    if (!m || typeof m !== 'object') continue;
+    if (m.projectPathSource === 'none') continue;
+    const existingKey = normalizePathKey(m.projectPath);
+    if (existingKey && regByPathKey.has(existingKey)) {
+      const canonical = regByPathKey.get(existingKey).path;
+      if (m.projectPath !== canonical) {
+        m.projectPath = canonical;
+        updatedCount++;
+      }
+      continue;
+    }
+    const resolved = resolveManualProjectPath(m.project, { registeredProjects: regList, snapshot });
+    const nextPath = resolved.projectPath ?? null;
+    const nextSource = resolved.projectPath ? resolved.source : null;
+    if ((m.projectPath ?? null) !== nextPath || (m.projectPathSource ?? null) !== nextSource) {
+      m.projectPath = nextPath;
+      if (nextSource) m.projectPathSource = nextSource;
+      else delete m.projectPathSource;
+      updatedCount++;
+    }
+  }
+  return { changed: updatedCount > 0, updatedCount };
 }
 
 function sanitizeSafeText(raw, limit) {
@@ -266,7 +488,22 @@ function pruneOverrides(overrides, { nowMs = Date.now(), inboxActiveIds = null }
   overrides.processedRequestIds = [...keepSet];
 }
 
-function toSnapshotItem(manualEntry) {
+function toSnapshotItem(manualEntry, { registeredProjects = null, snapshot = null } = {}) {
+  let projectPath = null;
+  if (manualEntry.projectPathSource !== 'none') {
+    const regList = sanitizeRegisteredProjects(registeredProjects);
+    const existingKey = normalizePathKey(manualEntry.projectPath);
+    if (regList.length > 0) {
+      const regByPathKey = new Map(regList.map(p => [p.pathKey, p]));
+      if (existingKey && regByPathKey.has(existingKey)) {
+        projectPath = regByPathKey.get(existingKey).path;
+      } else {
+        projectPath = resolveManualProjectPath(manualEntry.project, { registeredProjects: regList, snapshot }).projectPath;
+      }
+    } else if (typeof manualEntry.projectPath === 'string' && LOCAL_DRIVE_PATH_RE.test(manualEntry.projectPath.trim())) {
+      projectPath = manualEntry.projectPath.trim();
+    }
+  }
   return {
     id: manualEntry.id,
     project: manualEntry.project,
@@ -275,8 +512,10 @@ function toSnapshotItem(manualEntry) {
     status: normalizeStatus(manualEntry.status, 'next'),
     confidence: normalizeConfidence(manualEntry.confidence, null),
     evidence: manualEntry.evidence ?? 'Claude 요청함',
-    projectPath: null,
+    ...(normalizeDueAt(manualEntry.dueAt) ? { dueAt: normalizeDueAt(manualEntry.dueAt) } : {}),
+    projectPath,
     threadId: null,
+    origin: 'manual',
   };
 }
 
@@ -299,7 +538,7 @@ function applyEditPatch(item, currentSection, editEntry) {
  * AI 스냅샷(또는 현재 priorities.json)에 edits → dismissed → manual을 결정적 순서로 병합한다.
  * sessionLastUserAtMap: Map<threadId, ms> — 실제 사용자 메시지 타임스탬프(파일 mtime 제외).
  */
-export function applyOverrides(snapshot, overrides, { sessionLastUserAtMap = null, nowMs = Date.now() } = {}) {
+export function applyOverrides(snapshot, overrides, { sessionLastUserAtMap = null, nowMs = Date.now(), registeredProjects = null } = {}) {
   const norm = normalizeOverrides(overrides);
   const manualIds = new Set(norm.manual.map(m => m.id).filter(Boolean));
   const editsByKey = new Map();
@@ -371,21 +610,34 @@ export function applyOverrides(snapshot, overrides, { sessionLastUserAtMap = nul
 
     const manualForSec = norm.manual.filter(m => (m.section === 'agent' ? 'agent' : 'user') === sec);
     const manualTop = manualForSec.filter(m => m.priority === 'top' || m.status === 'blocked' || m.status === 'decision');
-    const manualRest = manualForSec.filter(m => !(m.priority === 'top' || m.status === 'blocked' || m.status === 'decision'));
+    const manualTopSet = new Set(manualTop);
+    const manualDue = manualForSec.filter(m => !manualTopSet.has(m) && isManualDueSoon(m, nowMs));
+    const manualDueSet = new Set(manualDue);
+    const manualRest = manualForSec.filter(m => !manualTopSet.has(m) && !manualDueSet.has(m));
 
-    // 수동 항목 슬롯을 먼저 보장(최대 10개)하되 일반 수동 항목은 AI decision/blocked 뒤로 배치 가능.
+    // 수동 항목 슬롯을 먼저 보장(최대 10개)하되, 마감 임박 수동 항목은 AI decision/blocked 바로 뒤·일반 next 앞에 배치한다.
     const manualBudget = Math.min(manualForSec.length, MAX_SECTION_ACTIONS);
     const aiBudget = MAX_SECTION_ACTIONS - manualBudget;
+    const aiAlert = aiItems.filter(item => item.status === 'blocked' || item.status === 'decision');
+    const aiOther = aiItems.filter(item => item.status !== 'blocked' && item.status !== 'decision');
 
-    for (const m of manualTop) pushUnique(toSnapshotItem(m));
+    const aliasContext = { userActions: filtered.user, codexActions: filtered.agent };
+    for (const m of manualTop) pushUnique(toSnapshotItem(m, { registeredProjects, snapshot: aliasContext }));
     let aiAdded = 0;
-    for (const item of aiItems) {
+    for (const item of aiAlert) {
       if (aiAdded >= aiBudget) break;
       const before = result.length;
       pushUnique(item);
       if (result.length > before) aiAdded++;
     }
-    for (const m of manualRest) pushUnique(toSnapshotItem(m));
+    for (const m of manualDue) pushUnique(toSnapshotItem(m, { registeredProjects, snapshot: aliasContext }));
+    for (const item of aiOther) {
+      if (aiAdded >= aiBudget) break;
+      const before = result.length;
+      pushUnique(item);
+      if (result.length > before) aiAdded++;
+    }
+    for (const m of manualRest) pushUnique(toSnapshotItem(m, { registeredProjects, snapshot: aliasContext }));
     for (const item of aiItems) pushUnique(item);
     return result;
   };
@@ -520,8 +772,9 @@ function recordDismissed(overrides, { section, item, nowIso, source, requestId =
       status: normalizeStatus(item.status, 'next'),
       confidence: normalizeConfidence(item.confidence, null),
       evidence: item.evidence ?? null,
-      projectPath: origin === 'manual' ? null : (item.projectPath ?? null),
+      projectPath: origin === 'manual' ? (savedManual?.projectPath ?? item.projectPath ?? null) : (item.projectPath ?? null),
       threadId: origin === 'manual' ? null : (item.threadId ?? null),
+      origin,
     },
     ...(savedManual ? { manualRecord: savedManual } : {}),
   });
@@ -570,7 +823,8 @@ export async function dismissTodoItem({ dataDir, sourcePath, section, project, a
     overrides.updatedAt = nowIso;
     pruneOverrides(overrides, { nowMs });
 
-    const nextSnapshot = applyOverrides(snapshot, overrides, { nowMs });
+    const registeredProjects = await readRegisteredProjectsCache(dataDir);
+    const nextSnapshot = applyOverrides(snapshot, overrides, { nowMs, registeredProjects });
     await writeJsonAtomic(path.join(dataDir, OVERRIDES_FILE), overrides);
     await writeJsonAtomic(sourcePath, nextSnapshot);
     return { status: 'dismissed', key, remainingUser: nextSnapshot.userActions.length, remainingAgent: nextSnapshot.codexActions.length };
@@ -637,8 +891,9 @@ export async function restoreTodoItems({ dataDir, sourcePath, key = null, all = 
           if (!overrides.manual.some(m => makeItemKey(m.section, m.project, m.action) === entry.key)) {
             overrides.manual.push(manualRec);
           }
-          restoredItem.projectPath = null;
+          restoredItem.projectPath = manualRec.projectPath ?? restoredItem.projectPath ?? null;
           restoredItem.threadId = null;
+          restoredItem.origin = 'manual';
         }
         targetList.unshift(restoredItem);
       }
@@ -700,17 +955,18 @@ function parseRequestItem(rawItem, { requireProjectAndAction = true } = {}) {
       ...(rawItem.confidence !== undefined && rawItem.confidence !== null ? { confidence: normalizeConfidence(rawItem.confidence) } : {}),
       ...(rawItem.reason !== undefined ? { reason: sanitizeSafeText(rawItem.reason, FIELD_LIMITS.reason) } : {}),
       ...(rawItem.evidence !== undefined ? { evidence: sanitizeSafeText(rawItem.evidence, FIELD_LIMITS.evidence) } : {}),
+      ...(rawItem.dueAt !== undefined && rawItem.dueAt !== null && normalizeDueAt(rawItem.dueAt) ? { dueAt: normalizeDueAt(rawItem.dueAt) } : {}),
       ...(rawItem.priority === 'top' ? { priority: 'top' } : {}),
     },
   };
 }
 
 /**
- * Google Drive 동기화 폴더의 `ADE Next 요청함.json`(및 Google Drive 중복 번호 `ADE Next 요청함 (N).json`)을
+ * Google Drive 동기화 폴더의 `ADE Blue 요청함.json`(및 Google Drive 중복 번호 `ADE Blue 요청함 (N).json`)을
  * 읽기 전용으로 읽어 미처리 요청만 1회 반영한다.
  * 파일별로 독립 파싱해 오래된 깨진 중복 파일 하나가 유효한 요청함 전체를 영구 차단하지 않게 한다.
  */
-export async function ingestInbox({ cloudFolder, dataDir, sourcePath, now = Date.now }) {
+export async function ingestInbox({ cloudFolder, dataDir, sourcePath, registeredProjects = null, now = Date.now }) {
   if (!cloudFolder || !sourcePath) return { status: 'unconfigured', processed: 0 };
 
   let entries;
@@ -863,6 +1119,9 @@ export async function ingestInbox({ cloudFolder, dataDir, sourcePath, now = Date
       return { status: 'unchanged', processed: 0 };
     }
 
+    const resolvedRegProjects = registeredProjects !== null
+      ? sanitizeRegisteredProjects(registeredProjects)
+      : await readRegisteredProjectsCache(dataDir);
     let snapshot = ensureSkeletonSnapshot(await readJsonSafe(sourcePath), nowIso);
     let snapshotDirty = false;
     const results = [];
@@ -885,7 +1144,7 @@ export async function ingestInbox({ cloudFolder, dataDir, sourcePath, now = Date
         if (found.status === 'found') {
           const hit = found.matches[0];
           recordDismissed(overrides, { section: hit.section, item: hit.item, nowIso, source: 'inbox', requestId: id, note });
-          snapshot = applyOverrides(snapshot, overrides, { nowMs });
+          snapshot = applyOverrides(snapshot, overrides, { nowMs, registeredProjects: resolvedRegProjects });
           snapshotDirty = true;
           const verb = ['drop', 'cancel', 'delete'].includes(rawOpText) ? '목록에서 제외했습니다' : '완료 처리했습니다';
           const matchedNote = found.matchKind && found.matchKind !== 'exact'
@@ -918,6 +1177,7 @@ export async function ingestInbox({ cloudFolder, dataDir, sourcePath, now = Date
           } else {
             // 이전에 숨겼던 항목을 명시적으로 다시 추가하면 숨김 해제
             overrides.dismissed = overrides.dismissed.filter(d => d.key !== key);
+            const matchedProject = resolveManualProjectPath(item.project, { registeredProjects: resolvedRegProjects, snapshot });
             overrides.manual.push({
               id: `manual-${createHash('sha1').update(`${id}:${key}`).digest('hex').slice(0, 10)}`,
               section: sec,
@@ -928,12 +1188,15 @@ export async function ingestInbox({ cloudFolder, dataDir, sourcePath, now = Date
               confidence: item.confidence ?? 'high',
               evidence: item.evidence ?? 'Claude 요청함',
               priority: item.priority ?? null,
+              ...(item.dueAt ? { dueAt: item.dueAt } : {}),
+              projectPath: matchedProject.projectPath,
+              ...(matchedProject.projectPath ? { projectPathSource: matchedProject.source } : {}),
               createdAt: nowIso,
               updatedAt: nowIso,
               source: 'inbox',
               requestId: id,
             });
-            snapshot = applyOverrides(snapshot, overrides, { nowMs });
+            snapshot = applyOverrides(snapshot, overrides, { nowMs, registeredProjects: resolvedRegProjects });
             snapshotDirty = true;
             outcome = { id, op, status: 'applied', appliedAt: nowIso, detail: '새 할 일을 추가했습니다.' };
           }
@@ -958,19 +1221,31 @@ export async function ingestInbox({ cloudFolder, dataDir, sourcePath, now = Date
               const manualIdx = overrides.manual.findIndex(m => (hit.item.id && m.id === hit.item.id) || makeItemKey(m.section, m.project, m.action) === hitKey);
               if (manualIdx >= 0) {
                 const cur = overrides.manual[manualIdx];
+                const nextProject = patch.project ?? cur.project;
+                let nextProjectPath = cur.projectPath ?? null;
+                let nextProjectPathSource = cur.projectPathSource ?? null;
+                if (patch.project && normalizeProjectLookupKey(patch.project) !== normalizeProjectLookupKey(cur.project) && cur.projectPathSource !== 'none') {
+                  const rematched = resolveManualProjectPath(nextProject, { registeredProjects: resolvedRegProjects, snapshot });
+                  nextProjectPath = rematched.projectPath;
+                  nextProjectPathSource = rematched.projectPath ? rematched.source : null;
+                }
                 overrides.manual[manualIdx] = {
                   ...cur,
                   section: patch.section ?? cur.section,
-                  project: patch.project ?? cur.project,
+                  project: nextProject,
                   action: patch.action ?? cur.action,
                   status: patch.status ?? cur.status,
                   confidence: patch.confidence !== undefined ? patch.confidence : (cur.confidence ?? 'high'),
                   reason: patch.reason !== undefined ? patch.reason : cur.reason,
                   evidence: patch.evidence !== undefined ? patch.evidence : cur.evidence,
                   priority: patch.priority ?? cur.priority ?? null,
+                  ...(patch.dueAt !== undefined ? { dueAt: patch.dueAt } : (cur.dueAt ? { dueAt: cur.dueAt } : {})),
+                  projectPath: nextProjectPath,
+                  ...(nextProjectPathSource ? { projectPathSource: nextProjectPathSource } : {}),
                   updatedAt: nowIso,
                   requestId: id,
                 };
+                if (!nextProjectPathSource) delete overrides.manual[manualIdx].projectPathSource;
               } else {
                 const existingEdit = overrides.edits.find(e => e.currentKey === hitKey || e.originalKey === hitKey || (Array.isArray(e.aliasKeys) && e.aliasKeys.includes(hitKey)));
                 const newSec = patch.section ?? hit.section;
@@ -1000,7 +1275,7 @@ export async function ingestInbox({ cloudFolder, dataDir, sourcePath, now = Date
                   });
                 }
               }
-              snapshot = applyOverrides(snapshot, overrides, { nowMs });
+              snapshot = applyOverrides(snapshot, overrides, { nowMs, registeredProjects: resolvedRegProjects });
               snapshotDirty = true;
               outcome = { id, op, status: 'applied', appliedAt: nowIso, detail: '할 일을 수정했습니다.' };
             } else if (found.status === 'ambiguous') {

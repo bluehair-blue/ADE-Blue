@@ -1,8 +1,8 @@
 // 디렉터(Claude Code 세션)가 Bash로 부르는 단발 검토자. 넘겨받은 자료만 보고 한 번 답한다.
-// Gemini는 AGY 구독(설정의 routing.agyFirst), Copilot, Vertex 순서로, Claude는 Claude CLI 구독(routing.claudeCliFirst), AGY 3p(Opus·Sonnet 5.5), Copilot, Anthropic API 순서로 보낸다.
+// Gemini는 AGY 구독(설정의 routing.agyFirst), Copilot, Vertex 순서로, Claude는 Claude CLI 구독(routing.claudeCliFirst), AGY 3p(Opus·Sonnet 5.5만. 5.6은 AGY에 없어 건너뜀), Copilot, Anthropic API 순서로 보낸다.
 // 사용: node scripts/review-secretary.mjs --ask "<검토 요청>" [--file <경로>]... [--model gemini/gemini-4-neon] [--thinking high]
+// 추론 수준은 변경 규모로 고른다: USAGE의 표기와 모델 배정 기준의 '검토 비서'가 같은 기준이다.
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {parseArgs} from 'node:util';
@@ -10,8 +10,8 @@ import {isRetryableAssistantError} from '@earendil-works/pi-ai';
 import {createRuntime} from '../src/model-runtime.mjs';
 import {loadEnvFile} from '../src/env-file.mjs';
 import {routeLabel} from '../src/copilot-route.mjs';
-import {tryAgyFirst,tryAgy3pReview,agyExecutable,agyFallbackLabel,AGY_TIMEOUT_MS} from '../src/agy-cli.mjs';
-import {runAgyAcpTurn} from '../src/agy-acp-client.mjs';
+import {tryAgyFirst,tryAgy3pReview,agyExecutable,agyFallbackLabel,agyFallbackBlockedError,AGY_TIMEOUT_MS} from '../src/agy-cli.mjs';
+import {runIsolatedAgyTurn} from '../src/agy-acp-client.mjs';
 import {tryClaudeCliFirst} from '../src/claude-cli.mjs';
 import {claudeApiFallbackBlocked,claudeFailureHead,claudeFallbackBlockedError,claudeFallbackLabel} from '../src/claude-quota.mjs';
 import {routing,agyExe,claudeExe,runtimeDir} from '../src/config.mjs';
@@ -26,11 +26,12 @@ export const MAX_SOURCE_CHARS=200_000;
 export const MAX_TOTAL_CHARS=600_000;
 // 단발 호출에는 ADE의 자동 재시도가 걸리지 않아 여기서 다시 보낸다. 합계 70초라 Bash 10분 한도 안에 네 번 호출이 들어간다.
 export const RETRY_DELAYS_MS=[10_000,20_000,40_000];
-export const USAGE='사용법: node scripts/review-secretary.mjs --ask "<무엇을 어떤 관점으로 검토할지>" [--file <경로>]... [--model gemini/gemini-4-neon] [--thinking high]\n표준 입력으로 파이프한 내용(예: git diff)도 자료로 붙는다.';
+export const USAGE='사용법: node scripts/review-secretary.mjs --ask "<무엇을 어떤 관점으로 검토할지>" [--file <경로>]... [--model gemini/gemini-4-neon] [--thinking high]\n표준 입력으로 파이프한 내용(예: git diff)도 자료로 붙는다.\n변경 규모별 추론 수준: gemini/gemini-4-neon은 소 medium, 중·대 high. claude/claude-opus-5-6은 소 low, 중 medium, 대 high(보안·동시성 같은 특수 감사만 xhigh).';
 
 export const REVIEW_SYSTEM_PROMPT=[
  '너는 계획·설계를 맡은 디렉터의 검토 비서다. 디렉터가 넘긴 자료만 보고 답한다. 도구는 없다.',
  '할 일: 결함, 위험, 빠진 경우, 틀린 가정, 검증되지 않은 주장을 찾는다.',
+ '재현 가능한 결함·계약 위반·회귀 위험만 보고하고, 스타일 취향·추측성 지적·사소한 리팩터링 제안은 제외한다.',
  '심각한 것부터 적고, 항목마다 근거를 단다. 근거는 "파일:줄" 또는 자료의 짧은 인용이다.',
  '자료만으로 확인할 수 없는 것은 문제로 단정하지 말고 "확인 못 함"으로 따로 적는다.',
  '칭찬, 자료 요약 되풀이, 전체 다시 쓰기는 하지 않는다. 고칠 방향은 필요한 만큼만 짧게 적는다.',
@@ -127,14 +128,10 @@ async function readPipedInput(stdin,{notice,noticeMs}={}){
  try{return new TextDecoder('utf-8',{fatal:true}).decode(bytes);}catch{throw inputError('표준 입력이 UTF-8 텍스트가 아닙니다.');}
 }
 
-const runIsolatedAgy3pReview=async input=>{
- const isolated=fs.mkdtempSync(path.join(os.tmpdir(),'ade-agy3p-review-'));
- try{return await runAgyAcpTurn({...input,cwd:isolated,readOnly:true,timeoutMs:input.timeoutMs??AGY_TIMEOUT_MS});}
- finally{fs.rmSync(isolated,{recursive:true,force:true,maxRetries:5,retryDelay:200});}
-};
-const configuredAgyFirst=input=>tryAgyFirst({enabled:routing.agyFirst,exe:agyExecutable({configured:agyExe}),runtimeDir,reserveRatio:routing.quotaReserveRatio,...input});
+export const runIsolatedAgyReview=input=>runIsolatedAgyTurn({...input,prefix:'ade-agy-review-',timeoutMs:input.timeoutMs??AGY_TIMEOUT_MS});
+const configuredAgyFirst=input=>tryAgyFirst({enabled:routing.agyFirst,exe:agyExecutable({configured:agyExe}),runtimeDir,reserveRatio:routing.quotaReserveRatio,run:runIsolatedAgyReview,...input});
 const configuredClaudeCliFirst=input=>tryClaudeCliFirst({enabled:routing.claudeCliFirst,exe:routing.claudeCliFirst?claudeExecutable({configured:claudeExe}):null,runtimeDir,reserveRatio:routing.quotaReserveRatio,...input});
-const configuredAgy3pFirst=input=>tryAgy3pReview({enabled:routing.agyFirst,exe:agyExecutable({configured:agyExe}),runtimeDir,reserveRatio:routing.quotaReserveRatio,run:runIsolatedAgy3pReview,...input});
+const configuredAgy3pFirst=input=>tryAgy3pReview({enabled:routing.agyFirst,exe:agyExecutable({configured:agyExe}),runtimeDir,reserveRatio:routing.quotaReserveRatio,run:runIsolatedAgyReview,...input});
 
 // 구독으로 먼저 보내는 길. Gemini는 AGY, Claude는 Claude CLI 1차 → AGY(3p) 2차 순서로 시도한다.
 const subscriptionsFor=({agyFirst,claudeCliFirst,agy3pFirst,provider,options,request})=>[
@@ -182,6 +179,10 @@ export async function main(argv,{stdin=process.stdin,stdout=process.stdout,stder
  }
  if(failures.length){
   const firstFailure=failures[0];
+  if(firstFailure.result.status==='blocked'){
+   warn(`검토 비서 실패: ${firstFailure.result.message||agyFallbackBlockedError({model:options.model,thinking:options.thinking})}`);
+   return 1;
+  }
   if(claudeApiFallbackBlocked({provider,model:options.model,thinking:options.thinking})){
    warn(`검토 비서 실패: ${claudeFallbackBlockedError(firstFailure.result,{model:options.model,thinking:options.thinking})}`);
    return 1;

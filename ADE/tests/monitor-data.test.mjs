@@ -59,9 +59,9 @@ test('thread eras, row times and summary parts align on startedAt so era heading
   assert.deepEqual(
     threadSummaryParts(
       { kind: 'instruction', provider: 'gemini', opinions: 2, tasks: 2, artifacts: 3 },
-      { providerLabel: id => ({ gemini: 'Gemini' })[id], projectName: 'AdeNext' }
+      { providerLabel: id => ({ gemini: 'Gemini' })[id], projectName: 'AdeBlue' }
     ),
-    ['Gemini', '의견 2', '보조 2', '결과물 3', 'AdeNext']
+    ['Gemini', '의견 2', '보조 2', '결과물 3', 'AdeBlue']
   );
   assert.deepEqual(
     threadSummaryParts({ kind: 'instruction', provider: 'gpt', opinions: 0, tasks: 0, artifacts: 0 }, { providerLabel: () => 'GPT' }),

@@ -272,3 +272,35 @@ test('with a shared memory a Gemini hand-off reads as before, and the route the 
  assert.deepEqual(seen.of('route').map(event=>event.label),['AGY 한도 소진 · 기존 연결 사용 → Gemini 연결','AGY 한도 소진 · 기존 연결 사용 → Copilot 경유']);
  assert.equal(handoff.piTookOver,false);handoff.delivered('pi');assert.equal(handoff.piTookOver,true);
 });
+
+test('createAgyFirst blocks Gemini minimal on paid Vertex across task, continuation, direct, and skipped runs when enabled, and allows it when disabled',async()=>{
+ for(const [label,runInput] of [
+  ['delegated',{runId:'r1',taskId:'t1',message:'작업'}],
+  ['continuation',{runId:'r2',taskId:'t1',continuation:true,message:'이어서'}],
+  ['direct_no_task',{runId:'r3',message:'직접 실행'}],
+  ['skip_match',{runId:'r4',taskId:'t2',message:'preview로 열어 줘'}],
+ ]){
+  const seen=collect(),refreshes=[];let called=0;
+  const agy=createAgyFirst({enabled:true,exe:()=>'agy.exe',runtimeDir:'runtime',provider:'google-vertex',model:'gemini-3.5-flash',thinking:'minimal',cwd:'C:\\p',connectionLabel:'Gemini 연결',emit:seen.emit,skip:namesAdeTool,tryFirst:async()=>{called++;return {status:'skipped'};},refreshUsage:input=>refreshes.push(input)});
+  const out=await agy.run(runInput);
+  assert.equal(out.completion?.type,'run_failed',label);
+  assert.match(out.completion.data.error,/low 이상/,label);
+  assert.match(out.completion.data.error,/routing\.agyFirst/,label);
+  assert.equal(out.message,undefined,label);
+  assert.equal(called,0,label);
+  assert.deepEqual(refreshes,[],label);
+  assert.equal(seen.of('route')[0]?.via,'blocked',label);
+ }
+
+ // tryFirst가 직접 blocked를 돌려준 경우에도 Pi로 넘기지 않고 run_failed로 차단한다.
+ const seen2=collect(),refreshes2=[];
+ const customBlocked=createAgyFirst({enabled:true,exe:()=>'agy.exe',runtimeDir:'runtime',provider:'google-vertex',model:'gemini-3.5-flash',thinking:'high',cwd:'C:\\p',connectionLabel:'Gemini 연결',emit:seen2.emit,tryFirst:async()=>({status:'blocked',model:'gemini-3.5-flash',thinking:'minimal',message:'blocked by policy'}),refreshUsage:input=>refreshes2.push(input)});
+ const out2=await customBlocked.run({runId:'r5',taskId:'t5',message:'작업'});
+ assert.equal(out2.completion?.type,'run_failed');assert.equal(out2.completion.data.error,'blocked by policy');assert.deepEqual(refreshes2,[]);
+
+ // enabled: false(routing.agyFirst 비활성)이면 minimal을 차단하지 않고 Pi 세션으로 넘긴다.
+ const seenOff=collect();
+ const disabled=createAgyFirst({enabled:false,exe:()=>'agy.exe',runtimeDir:'runtime',provider:'google-vertex',model:'gemini-3.5-flash',thinking:'minimal',cwd:'C:\\p',connectionLabel:'Gemini 연결',emit:seenOff.emit,tryFirst:async()=>({status:'skipped'}),refreshUsage:()=>{}});
+ assert.deepEqual(await disabled.run({runId:'r6',taskId:'t6',message:'작업'}),{message:'작업'});
+ assert.deepEqual(seenOff.events,[]);
+});

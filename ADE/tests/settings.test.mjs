@@ -134,7 +134,7 @@ test('Settings.ps1 reads the same values as settings.mjs',{skip:process.platform
  for(const extra of cases){
   const env=cleanEnv(extra);
   let expected;try{const {connections,modelsFile,defaults,routing,claudeExe,agyExe,...scriptPart}=resolveSettings({env});expected=scriptPart;}catch(error){expected={error:true};}
-  const actual=await run('powershell.exe',['-NoProfile','-NonInteractive','-Command',`[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); . '${settingsScript.replace(/'/g,"''")}'; Get-AdeNextSettings | ConvertTo-Json -Compress -Depth 6`],{env,windowsHide:true}).then(({stdout})=>JSON.parse(stdout),()=>({error:true}));
+  const actual=await run('powershell.exe',['-NoProfile','-NonInteractive','-Command',`[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); . '${settingsScript.replace(/'/g,"''")}'; Get-AdeBlueSettings | ConvertTo-Json -Compress -Depth 6`],{env,windowsHide:true}).then(({stdout})=>JSON.parse(stdout),()=>({error:true}));
   assert.deepEqual(actual,expected,JSON.stringify(extra));
  }
 });

@@ -257,6 +257,35 @@ test('installClaudeMain hands off early Opus 5.5 failure to AGY 3p without dupli
   });
 });
 
+test('installClaudeMain sends Opus and Sonnet 5.6 to the Pi session, not AGY 3p, when Claude CLI fails early', async () => {
+  for (const [modelId, thinkingLevel] of [['claude-opus-5-6', 'high'], ['claude-sonnet-5-6', 'medium']]) {
+    await withTempDir(async runtimeDir => {
+      const nowMs = Date.now();
+      const healthy = { weekly: { remaining: 0.8, resetAt: nowMs + 86_400_000 }, fiveHour: { remaining: 0.9, resetAt: nowMs + 3_600_000 } };
+      recordAgyUsage(runtimeDir, { groups: { '3p': healthy } }, { now: nowMs, reserveRatio: 0.05 });
+      const { session, getNativeCalls } = createFakeSession({ modelId, thinkingLevel });
+      const agyMain = installAgyMain({
+        session, runtimeDir, cwd: runtimeDir, enabled: true, exe: () => 'agy.exe', reserveRatio: 0.05, now: () => nowMs,
+        getTools: () => [], refreshUsage: () => null, agyMcpConfigFile: null,
+        bridgeFactory: async () => { throw new Error('AGY must not start'); },
+        clientFactory: () => { throw new Error('AGY must not start'); },
+      });
+      let handoffs = 0;
+      const claudeMain = installClaudeMain({
+        session, runtimeDir, workerId: 'w-main', project: { id: 'p-1', path: runtimeDir }, cwd: runtimeDir,
+        enabled: true, exe: () => 'claude.exe', reserveRatio: 0.05, now: () => nowMs,
+        handoffToAgy: (turnMessages, opts) => { handoffs++; return agyMain.runHandoff(turnMessages, opts); },
+        runImpl: async () => { throw new Error('You have hit your limit · resets 5pm'); },
+      });
+      await session.agent.runPromptMessages([{ role: 'user', content: 'PROMPT_56', timestamp: 100 }]);
+      assert.equal(handoffs, 1, modelId);
+      assert.equal(getNativeCalls(), 1, `${modelId} continues on the Pi session (paid API allowed)`);
+      await claudeMain.dispose();
+      await agyMain.dispose();
+    });
+  }
+});
+
 test('installClaudeMain retries once with a fresh session when --resume fails before any output', async () => {
   await withTempDir(async runtimeDir => {
     const { session } = createFakeSession({ modelId: 'claude-opus-5-5', thinkingLevel: 'high' });
@@ -416,5 +445,99 @@ test('installClaudeMain ignores late events after turn close (C1) and emits queu
     assert.equal(emitted.filter(m => m.content === 'CONTINUATION_CUSTOM').length, 0, 'existing continuation message must not be re-emitted');
     assert.equal(emitted.filter(m => m.content === 'STEER_DURING_CONT').length, 1, 'initial steering message must be emitted');
     await claudeMain.dispose();
+  });
+});
+
+test('installClaudeMain suppresses pre-turn auto-compaction while Fable xhigh/max is blocked and excludes blocked prompts from recovery context', async () => {
+  await withTempDir(async runtimeDir => {
+    const nowMs = Date.now();
+    recordClaudeRateLimit(runtimeDir, {
+      status: 'rejected',
+      rateLimitType: 'seven_day_overage_included',
+      utilization: 1,
+      resetsAt: Math.floor((nowMs + 86_400_000) / 1000),
+      unifiedWindows: {
+        seven_day: { utilization: 0.40, resetsAt: Math.floor((nowMs + 86_400_000) / 1000), status: 'allowed' },
+        seven_day_overage_included: { utilization: 1, resetsAt: Math.floor((nowMs + 86_400_000) / 1000), status: 'rejected' },
+      },
+    }, { now: nowMs, reserveRatio: 0.05, model: 'claude-fable-5-2' });
+
+    const { session, getNativeCalls } = createFakeSession({ modelId: 'claude-fable-5-2', thinkingLevel: 'xhigh' });
+    session.agent.state.model.contextWindow = 1000;
+    let autoCompactionCalls = 0;
+    let originalCheckCalls = 0;
+    session.settingsManager = { getCompactionSettings: () => ({ enabled: true, reserveTokens: 900, keepRecentTokens: 100 }) };
+    session.sessionManager.buildSessionProjection = () => ({ messages: session.agent.state.messages });
+    session._runAutoCompaction = async () => { autoCompactionCalls++; return true; };
+    session._checkCompaction = async () => { originalCheckCalls++; return true; };
+    session._isRetryableError = () => true;
+
+    const sentMessages = [];
+    const claudeMain = installClaudeMain({
+      session,
+      runtimeDir,
+      workerId: 'w-main',
+      project: { id: 'p-1', path: runtimeDir },
+      cwd: runtimeDir,
+      enabled: true,
+      exe: () => 'claude.exe',
+      reserveRatio: 0.05,
+      now: () => nowMs,
+      runImpl: async opts => {
+        sentMessages.push(opts.message);
+        return { text: 'OPUS_RECOVERED', sessionId: 'sid-opus', usage: { input_tokens: 80, output_tokens: 20 } };
+      },
+    });
+
+    // 1) 문맥이 압축 임계치를 넘긴 상태에서도 Fable xhigh 차단 중에는 사전 자동 압축(_runAutoCompaction)이 실행되지 않아야 한다.
+    const hugeMsg = { role: 'user', content: 'x'.repeat(2000), timestamp: 1 };
+    session.agent.state.messages.push(hugeMsg);
+    assert.equal(await session._checkCompaction(hugeMsg, false), false, 'pre-turn compaction must be suppressed while Fable is blocked');
+    assert.equal(autoCompactionCalls, 0);
+    assert.equal(originalCheckCalls, 0);
+
+    // 2) Fable xhigh 차단 턴 실행: 유료 API·CLI 모두 0회, 차단 assistant 메시지도 사전·사후 압축 및 재시도 억제.
+    await session.agent.runPromptMessages([{ role: 'user', content: 'FABLE_BLOCKED_PROMPT', timestamp: 2 }]);
+    assert.equal(sentMessages.length, 0);
+    assert.equal(getNativeCalls(), 0);
+    const blockedAssistant = session.agent.state.messages.at(-1);
+    assert.equal(blockedAssistant.stopReason, 'error');
+    assert.equal(session._isRetryableError(blockedAssistant), false);
+    assert.equal(await session._checkCompaction(blockedAssistant, true), false);
+    assert.equal(await session._checkCompaction(blockedAssistant, false), false);
+    assert.equal(autoCompactionCalls, 0);
+
+    // 3) 복구 턴: Opus 5.5로 전환해 실행하면 정상 완료되며 차단됐던 FABLE_BLOCKED_PROMPT는 이전 문맥 머리말에 섞이지 않는다.
+    session.agent.state.model = { id: 'claude-opus-5-5', provider: 'anthropic', api: 'anthropic-messages', contextWindow: 1_000_000 };
+    await session.agent.runPromptMessages([{ role: 'user', content: 'RECOVERY_OPUS_TURN', timestamp: 3 }]);
+    assert.equal(sentMessages.length, 1);
+    assert.equal(getNativeCalls(), 0);
+    assert.match(sentMessages[0], /RECOVERY_OPUS_TURN/);
+    assert.doesNotMatch(sentMessages[0], /FABLE_BLOCKED_PROMPT/, 'blocked prompt must not leak into recovery context');
+    assert.equal(session.agent.state.messages.at(-1).stopReason, 'stop');
+    await claudeMain.dispose();
+
+    // 4) 실행 파일 없음(missing)으로 Fable max가 차단될 때도 사전 자동 압축을 억제한다.
+    const missing = createFakeSession({ modelId: 'claude-fable-5-2', thinkingLevel: 'max' });
+    missing.session.agent.state.model.contextWindow = 1000;
+    let missingAutoCompact = 0;
+    missing.session.settingsManager = { getCompactionSettings: () => ({ enabled: true, reserveTokens: 900, keepRecentTokens: 100 }) };
+    missing.session.sessionManager.buildSessionProjection = () => ({ messages: missing.session.agent.state.messages });
+    missing.session._runAutoCompaction = async () => { missingAutoCompact++; return true; };
+    missing.session._checkCompaction = async () => { missingAutoCompact++; return true; };
+    const missingMain = installClaudeMain({
+      session: missing.session,
+      runtimeDir,
+      workerId: 'w-main-2',
+      project: { id: 'p-1', path: runtimeDir },
+      cwd: runtimeDir,
+      enabled: true,
+      exe: () => null,
+    });
+    const mMsg = { role: 'user', content: 'y'.repeat(2000), timestamp: 10 };
+    missing.session.agent.state.messages.push(mMsg);
+    assert.equal(await missing.session._checkCompaction(mMsg, false), false);
+    assert.equal(missingAutoCompact, 0);
+    await missingMain.dispose();
   });
 });

@@ -8,7 +8,9 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $candidateDir = Join-Path $root $Candidate
-$exe = Join-Path $candidateDir 'AdeNext.exe'
+$exe = Join-Path $candidateDir 'AdeBlue.exe'
+$runnerDir = Join-Path $candidateDir 'runner'
+$runnerExe = Join-Path $runnerDir 'AdeBlueRun.exe'
 $results = [System.Collections.Generic.List[object]]::new()
 
 function Invoke-Check {
@@ -55,6 +57,8 @@ function Invoke-WinExeCheck {
         [string]$Flag
     )
     $proc = Start-Process -FilePath $exe -ArgumentList $Flag -Wait -PassThru -WindowStyle Hidden
+    # 실제 창을 쓰는 검사는 화면이 잠겼거나 사용자가 쓰는 중이면 3으로 끝난다. 통과가 아니다.
+    if ($proc.ExitCode -eq 3) { throw '실행 안 함(화면이 잠겼거나 사용자가 쓰는 중)' }
     if ($proc.ExitCode -ne 0) {
         throw "exit $($proc.ExitCode)"
     }
@@ -63,10 +67,21 @@ function Invoke-WinExeCheck {
 Push-Location $root
 try {
     $published = Invoke-Check '후보 게시' {
-        Invoke-Native 'dotnet' @('publish', 'src\AdeNext.csproj', '-c', 'Release', '-o', $candidateDir)
+        Invoke-Native 'dotnet' @('publish', 'src\AdeBlue.csproj', '-c', 'Release', '-o', $candidateDir)
+        Invoke-Native 'dotnet' @('publish', 'src\runner\AdeBlueRun.csproj', '-c', 'Release', '-o', $runnerDir)
     }
 
-    foreach ($flag in @('--self-test', '--test-ade-integration', '--test-ade-launcher', '--test-monitor-target', '--test-design', '--test-taskbar')) {
+    if ($published) {
+        [void](Invoke-Check '예약 실행기 --self-test' {
+            $proc = Start-Process -FilePath $runnerExe -ArgumentList '--self-test' -Wait -PassThru -WindowStyle Hidden
+            if ($proc.ExitCode -ne 0) { throw "exit $($proc.ExitCode)" }
+        })
+    } else {
+        Write-Host ("{0,-26} {1,-4} {2,6:N2}s  (후보 게시 실패로 건너뜀)" -f '예약 실행기 --self-test', '실패', 0)
+        $results.Add([pscustomobject]@{ Name = '예약 실행기 --self-test'; Ok = $false; Seconds = 0; Detail = '후보 게시 실패' })
+    }
+
+    foreach ($flag in @('--self-test', '--test-ade-integration', '--test-ade-launcher', '--test-monitor-target', '--test-design', '--test-taskbar', '--test-stall-probe')) {
         if ($published) {
             [void](Invoke-Check "위젯 $flag" { Invoke-WinExeCheck $flag })
         }
@@ -75,6 +90,10 @@ try {
             $results.Add([pscustomobject]@{ Name = "위젯 $flag"; Ok = $false; Seconds = 0; Detail = '후보 게시 실패' })
         }
     }
+
+    [void](Invoke-Check '예약 작업 이전 검사' {
+        Invoke-Native 'powershell' @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', '검증/예약 작업 이전 검사.ps1')
+    })
 
     [void](Invoke-Check '사용량 게시 검사' {
         Invoke-Native 'pwsh' @('-NoProfile', '-File', '검증/Test-Usage.ps1')
@@ -97,6 +116,7 @@ try {
     })
 
     if ($WithWindow) {
+        [void](Invoke-Check '위젯 --test-widget-raise' { Invoke-WinExeCheck '--test-widget-raise' })
         [void](Invoke-Check '위젯 세션 열기' {
             Invoke-Native 'node' @('검증/위젯 세션 열기.mjs')
         })

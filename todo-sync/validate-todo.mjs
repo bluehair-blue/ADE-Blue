@@ -4,10 +4,13 @@ import path from 'node:path';
 export const MAX_SECTION_ACTIONS = 10;
 export const VALID_STATUSES = new Set(['blocked', 'decision', 'next', 'uncertain']);
 export const VALID_CONFIDENCES = new Set(['high', 'medium', 'low']);
+const VALID_ORIGINS = new Set(['ai', 'manual']);
 
 const ISO_TIME_RE = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/;
 const LOCAL_DRIVE_PATH_RE = /^[A-Za-z]:[\\/]/;
 const SESSION_ID_PREFIX_RE = /^[a-f0-9][a-f0-9-]{7,63}$/i;
+const UUID_PREFIX8_RE = /^[a-f0-9]{8}-/i;
+const UUID_VERSION_RE = /^[a-f0-9]{8}-[a-f0-9]{4}-([a-f0-9])[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 const EVIDENCE_DATE_RE = /\b(\d{4}-\d{2}-\d{2})\b/;
 const EVIDENCE_TOKEN_RE = /\b([a-f0-9]{8,64}(?:-[a-f0-9]{4,}){0,4})\b/gi;
 const EVIDENCE_PAREN_TOKEN_RE = /\(([a-f0-9]{8,64}(?:-[a-f0-9]{4,}){0,4})\)/gi;
@@ -101,7 +104,44 @@ function buildAllowedMap(allowedProjectPaths = []) {
   return allowedMap;
 }
 
-function buildPiLinkContext({ allowedProjectPaths = [], sessions = [], piSessionIndex = null, piNativeAliases = null, nonPiSessionIds = null } = {}) {
+function damerauLevenshtein(a, b, maxDist = 3) {
+  const m = a.length, n = b.length;
+  if (Math.abs(m - n) > maxDist) return maxDist + 1;
+  if (a === b) return 0;
+  let prev2 = new Array(n + 1);
+  let prev1 = new Array(n + 1);
+  let curr = new Array(n + 1);
+  for (let j = 0; j <= n; j++) prev1[j] = j;
+  for (let i = 1; i <= m; i++) {
+    curr[0] = i;
+    let rowMin = curr[0];
+    const ai = a.charCodeAt(i - 1);
+    for (let j = 1; j <= n; j++) {
+      const bj = b.charCodeAt(j - 1);
+      const cost = ai === bj ? 0 : 1;
+      let val = Math.min(prev1[j] + 1, curr[j - 1] + 1, prev1[j - 1] + cost);
+      if (i > 1 && j > 1 && ai === b.charCodeAt(j - 2) && a.charCodeAt(i - 2) === bj) {
+        val = Math.min(val, prev2[j - 2] + 1);
+      }
+      curr[j] = val;
+      if (val < rowMin) rowMin = val;
+    }
+    if (rowMin > maxDist) return maxDist + 1;
+    const tmp = prev2;
+    prev2 = prev1;
+    prev1 = curr;
+    curr = tmp;
+  }
+  return prev1[n];
+}
+
+function isNonV7Uuid(value) {
+  if (typeof value !== 'string') return false;
+  const match = value.trim().match(UUID_VERSION_RE);
+  return Boolean(match && match[1].toLowerCase() !== '7');
+}
+
+function buildPiLinkContext({ allowedProjectPaths = [], sessions = [], tasks = [], piSessionIndex = null, piNativeAliases = null, nonPiSessionIds = null } = {}) {
   const allowedMap = buildAllowedMap(allowedProjectPaths);
   const rawPi = Array.isArray(piSessionIndex) && piSessionIndex.length > 0
     ? piSessionIndex
@@ -157,7 +197,15 @@ function buildPiLinkContext({ allowedProjectPaths = [], sessions = [], piSession
     }
   }
 
-  return { allowedMap, piList, byId, aliasMap, nonPiSet };
+  const taskIdSet = new Set();
+  for (const t of tasks ?? []) {
+    const id = typeof t?.id === 'string' ? t.id.trim().toLowerCase() : '';
+    if (!id) continue;
+    taskIdSet.add(id);
+    if (id.startsWith('task:')) taskIdSet.add(id.slice(5));
+  }
+
+  return { allowedMap, piList, byId, aliasMap, nonPiSet, taskIdSet };
 }
 
 function resolvePiCandidate(token, { projectKey, dateHint }, ctx) {
@@ -179,22 +227,43 @@ function resolvePiCandidate(token, { projectKey, dateHint }, ctx) {
     if (uniqueIds.size === 1) return aliases[0];
   }
 
-  if (!SESSION_ID_PREFIX_RE.test(clean)) return null;
-  let matches = ctx.piList.filter(p => p.idLower.startsWith(lower));
-  if (!matches.length) return null;
-  if (matches.length > 1 && projectKey) {
-    const sameProj = matches.filter(p => p.projectKey === projectKey);
-    if (sameProj.length) matches = sameProj;
+  const narrowMatches = list => {
+    let matches = list;
+    if (matches.length > 1 && projectKey) {
+      const sameProj = matches.filter(p => p.projectKey === projectKey);
+      if (sameProj.length) matches = sameProj;
+    }
+    if (matches.length > 1 && dateHint) {
+      const sameDate = matches.filter(p => {
+        if (p.updatedAt.startsWith(dateHint)) return true;
+        const ms = Date.parse(p.updatedAt);
+        return Number.isFinite(ms) && formatKoreaIsoNow(new Date(ms)).startsWith(dateHint);
+      });
+      if (sameDate.length) matches = sameDate;
+    }
+    return matches;
+  };
+
+  if (SESSION_ID_PREFIX_RE.test(clean)) {
+    const prefixMatches = narrowMatches(ctx.piList.filter(p => p.idLower.startsWith(lower)));
+    if (prefixMatches.length === 1) return prefixMatches[0];
+    if (prefixMatches.length > 1) return null;
   }
-  if (matches.length > 1 && dateHint) {
-    const sameDate = matches.filter(p => {
-      if (p.updatedAt.startsWith(dateHint)) return true;
-      const ms = Date.parse(p.updatedAt);
-      return Number.isFinite(ms) && formatKoreaIsoNow(new Date(ms)).startsWith(dateHint);
-    });
-    if (sameDate.length) matches = sameDate;
+
+  // LLM이 UUID 일부를 전치·누락·삽입(예: 7499↔4799, 35·37자)한 경우: 앞 8자(UUIDv7 65초 창) + Damerau-Levenshtein <= 3 유일 일치로 복구한다.
+  if (clean.length >= 16 && UUID_PREFIX8_RE.test(clean) && !ctx.nonPiSet.has(lower) && !ctx.taskIdSet.has(lower)) {
+    const prefix8 = lower.slice(0, 8);
+    const nearPool = narrowMatches(ctx.piList.filter(p => p.idLower.startsWith(prefix8)));
+    const scored = nearPool
+      .map(p => ({ item: p, dist: damerauLevenshtein(lower, p.idLower, 3) }))
+      .filter(x => x.dist <= 3)
+      .sort((a, b) => a.dist - b.dist);
+    if (scored.length === 1 || (scored.length > 1 && scored[0].dist < scored[1].dist)) {
+      return scored[0].item;
+    }
   }
-  return matches.length === 1 ? matches[0] : null;
+
+  return null;
 }
 
 function isKnownNonPiId(threadId, ctx) {
@@ -263,8 +332,10 @@ function resolvePreferredPiLink({ threadId, projectPath, evidence, sessionIds = 
     }
   }
 
-  // 2) 수집 창 밖의 유효한 Pi ID나 미지의 ID를 덮어쓰지 않도록, null이거나 알려진 비-Pi 세션 ID일 때만 보정한다.
-  const canRemap = !threadId || isKnownNonPiId(threadId, ctx);
+  // 2) 미지 UUIDv7·ADE 작업 ID는 보존하고, null·알려진 비-Pi ID·미지 비-v7 UUID(예: 14일 창 밖 Claude/AGY v4)만 sessionIds/evidence로 Pi 승격을 시도한다.
+  const lowerThread = threadId ? threadId.toLowerCase() : '';
+  const isUnknownExternalUuid = Boolean(threadId && isNonV7Uuid(threadId) && !ctx.taskIdSet.has(lowerThread));
+  const canRemap = !threadId || isKnownNonPiId(threadId, ctx) || isUnknownExternalUuid;
   if (!canRemap) return { threadId, projectPath };
 
   // 3) 모델이 구조 필드 sessionIds를 줬으면 그중 Pi 세션을 우선 선택한다.
@@ -344,6 +415,7 @@ export function sanitizeModelTodo(raw, {
   sourceSignature = null,
   reviewedAt = formatKoreaIsoNow(),
   sessions = [],
+  tasks = [],
   piSessionIndex = null,
   piNativeAliases = null,
   nonPiSessionIds = null,
@@ -354,7 +426,7 @@ export function sanitizeModelTodo(raw, {
   if (!Array.isArray(raw.userActions)) {
     throw new Error('userActions가 배열이 아닙니다.');
   }
-  const linkCtx = buildPiLinkContext({ allowedProjectPaths, sessions, piSessionIndex, piNativeAliases, nonPiSessionIds });
+  const linkCtx = buildPiLinkContext({ allowedProjectPaths, sessions, tasks, piSessionIndex, piNativeAliases, nonPiSessionIds });
   const allowedMap = linkCtx.allowedMap;
   const resolveAllowedPath = value => {
     const key = normalizePathKey(value);
@@ -389,8 +461,10 @@ export function sanitizeModelTodo(raw, {
         evidence,
         sessionIds: rawSessionIds,
       }, linkCtx);
+      const rawId = cleanText(item.id, LIMITS.id);
+      const safeId = rawId && !rawId.toLowerCase().startsWith('manual-') ? rawId : `${prefix}-${result.length + 1}`;
       result.push({
-        id: cleanText(item.id, LIMITS.id) ?? `${prefix}-${result.length + 1}`,
+        id: safeId,
         project,
         action,
         reason: cleanText(item.reason, LIMITS.reason),
@@ -399,6 +473,7 @@ export function sanitizeModelTodo(raw, {
         evidence,
         projectPath: resolvedLink.projectPath,
         threadId: resolvedLink.threadId,
+        origin: 'ai',
       });
       if (result.length >= MAX_SECTION_ACTIONS) break;
     }
@@ -457,6 +532,9 @@ export function validateTodoSnapshot(snapshot) {
     }
     if (item.confidence !== null && item.confidence !== undefined && !VALID_CONFIDENCES.has(item.confidence)) {
       throw new Error(`${label}: 허용되지 않은 confidence(${item.confidence})`);
+    }
+    if (item.origin !== null && item.origin !== undefined && !VALID_ORIGINS.has(item.origin)) {
+      throw new Error(`${label}: 허용되지 않은 origin(${item.origin})`);
     }
   };
   snapshot.userActions.forEach((item, i) => checkItem(item, `userActions[${i}]`));

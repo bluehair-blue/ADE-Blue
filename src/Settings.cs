@@ -2,7 +2,7 @@ using System.Collections;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
-namespace AdeNext;
+namespace AdeBlue;
 
 // settings/settings.json에서 위젯이 쓰는 값만 읽는다. 규칙은 ADE/src/settings.mjs, Settings.ps1과 같다(환경변수 → settings.json → 기본값).
 // Monitor: null(주 모니터), 번호(장치 이름 \\.\DISPLAYn의 n) 또는 장치 이름. TodoSource: 할 일 파일의 전체 경로(없으면 할 일 영역을 그리지 않는다).
@@ -10,11 +10,12 @@ namespace AdeNext;
 // Taskbar: 작업 표시줄 상시 사용량 위젯 설정(없으면 기본값: 켜짐, 왼쪽, 여백 0).
 sealed record TaskbarSettings(bool Enabled = true, string Position = "left", int Offset = 0);
 
-sealed record WidgetSettings(string? SettingsDir, string RuntimeDir, int Port, string? Font, string? Monitor = null, string? TodoSource = null, IReadOnlyList<UsageRow>? Usage = null, TaskbarSettings? Taskbar = null, string? TodoCloudFolder = null)
+sealed record WidgetSettings(string? SettingsDir, string RuntimeDir, int Port, string? Font, string? Monitor = null, string? TodoSource = null, IReadOnlyList<UsageRow>? Usage = null, TaskbarSettings? Taskbar = null, string? TodoCloudFolder = null, string? Theme = null)
 {
     internal const string DefaultFont="Noto Sans KR", FallbackFont="Malgun Gothic";
     internal IReadOnlyList<UsageRow> UsageRows => Usage ?? [];
     internal TaskbarSettings TaskbarConfig => Taskbar ?? new();
+    internal ThemePreference ThemePreference => ThemeEngine.ParsePreference(Theme);
 
     // Windows의 환경변수 이름은 대소문자를 가리지 않는다(Node, PowerShell과 같게).
     internal static WidgetSettings Read(string root) => Read(root,new Hashtable(Environment.GetEnvironmentVariables(),StringComparer.OrdinalIgnoreCase));
@@ -33,12 +34,17 @@ sealed record WidgetSettings(string? SettingsDir, string RuntimeDir, int Port, s
         JsonElement? Field(JsonElement parent,string name) => parent.ValueKind==JsonValueKind.Object&&parent.TryGetProperty(name,out var value)&&Filled(value)?value:null;
         var runtime=Env("ADE_RUNTIME_DIR")??Field(settings,"runtimeDir")?.ToString()??"runtime";
         var port=Env("ADE_PORT") is { } envPort ? ParsePort(envPort,"ADE_PORT") : Field(settings,"port") is { } filePort ? ParsePort(filePort.ToString(),"settings.json port") : 47950;
-        string? font=null,monitor=null,todo=null,todoCloudFolder=null;List<UsageRow>? rows=null;TaskbarSettings? taskbar=null;
+        string? font=null,monitor=null,todo=null,todoCloudFolder=null,theme=null;List<UsageRow>? rows=null;TaskbarSettings? taskbar=null;
         if(Field(settings,"widget") is { } widget){
             if(widget.ValueKind!=JsonValueKind.Object)throw new InvalidDataException("settings.json widget: 객체여야 합니다.");
             if(Field(widget,"font") is { } fontValue){
                 if(fontValue.ValueKind!=JsonValueKind.String||string.IsNullOrWhiteSpace(fontValue.GetString()))throw new InvalidDataException("settings.json widget.font: 비어 있지 않은 글자여야 합니다.");
                 font=fontValue.GetString();
+            }
+            if(Field(widget,"theme") is { } themeValue){
+                var rawTheme=themeValue.ValueKind==JsonValueKind.String?themeValue.GetString()?.Trim().ToLowerInvariant():null;
+                if(rawTheme is not ("system" or "light" or "dark"))throw new InvalidDataException("settings.json widget.theme: \"system\", \"light\", \"dark\" 가운데 하나여야 합니다.");
+                theme=rawTheme;
             }
             if(Field(widget,"monitor") is { } monitorValue){
                 monitor=monitorValue.ValueKind switch {
@@ -97,7 +103,7 @@ sealed record WidgetSettings(string? SettingsDir, string RuntimeDir, int Port, s
                 taskbar=new(enabled,position,offset);
             }
         }
-        return new(dir,ExpandPath(root,runtime,env),port,font,monitor,todo,rows is { Count: >0 } ? rows : null,taskbar,todoCloudFolder);
+        return new(dir,ExpandPath(root,runtime,env),port,font,monitor,todo,rows is { Count: >0 } ? rows : null,taskbar,todoCloudFolder,theme);
     }
 
     // Node의 filled와 같다: null과 빈 글자만 빈 값이다.

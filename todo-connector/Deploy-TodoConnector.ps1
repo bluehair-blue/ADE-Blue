@@ -4,13 +4,13 @@
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $repoRoot 'Settings.ps1')
-$settingsDir = Get-AdeNextSettingsDir
+$settingsDir = Get-AdeBlueSettingsDir
 if (-not $settingsDir) { throw '설정 폴더를 찾지 못했습니다.' }
 if (-not (Get-Command wrangler -ErrorAction SilentlyContinue)) { throw 'wrangler가 없습니다. npm i -g wrangler 로 설치하고 wrangler login 으로 Cloudflare에 로그인한 뒤 다시 실행하세요.' }
 if (-not (Get-Command node -ErrorAction SilentlyContinue)) { throw 'node가 없습니다. Node.js 22.19 이상을 설치한 뒤 다시 실행하세요.' }
 
-$workerName = 'ade-next-todo'
-$kvTitle = 'ade-next-widget-todo'
+$workerName = 'ade-blue-todo'
+$kvTitle = 'ade-blue-widget-todo'
 $configFile = Join-Path $settingsDir 'todo-connector.json'
 $wranglerFile = Join-Path $settingsDir 'todo-connector.wrangler.json'
 $utf8 = New-Object Text.UTF8Encoding $false
@@ -108,7 +108,7 @@ if ($NewReadKey -or $secrets.StdOut -notmatch '\bREAD_KEY\b') {
   Write-Host ''
   Write-Host '== Claude에 붙이기 (claude.ai 웹이나 Claude 데스크톱) =='
   Write-Host '1. Customize > Connectors > + Add > Add custom connector'
-  Write-Host "2. 이름: ADE Next 할 일 / 주소: $url/mcp"
+  Write-Host "2. 이름: ADE Blue 할 일 / 주소: $url/mcp"
   Write-Host '3. 로그인 방식: API key, Authorization: Bearer 로 보내기, 키는 아래 값'
   Write-Host "   $readKey"
   Write-Host '4. Claude Duet에서 "위젯 할 일 보여줘"라고 물어 본다'

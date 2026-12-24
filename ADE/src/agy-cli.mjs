@@ -7,16 +7,43 @@ import path from 'node:path';
 import {spawn} from 'node:child_process';
 import {withSyncFileLock} from './file-lock.mjs';
 
-// AGY의 모델 이름은 '모델-추론수준'이고 수준은 이 넷이다(agy models, 1.5.20). 없는 조합은 AGY가 바로 거절한다.
+// AGY의 모델 이름은 '모델-추론수준'이고 수준은 이 넷이다(agy models, 1.6.1. gemini-helium도 같다). 없는 조합은 AGY가 바로 거절한다.
 const AGY_LEVELS=['low','medium','high','xhigh'];
 export const agyModelId=(model,thinking)=>/^gemini-/.test(model??'')&&AGY_LEVELS.includes(thinking)?`${model}-${thinking}`:null;
 const baseModel=id=>id.replace(/-(?:low|medium|high|xhigh)$/,'');
 // AGY로 먼저 보내는 연결은 Google의 연결과 Copilot이다. 다른 게이트웨이로 고른 Gemini는 그 연결의 것으로 둔다.
 const AGY_FIRST_PROVIDERS=['google-vertex','google','github-copilot'];
+// routing.agyFirst가 켜져 있을 때 AGY 미지원 추론 수준(minimal)이 무음으로 유료 종량제 Google/Vertex API로 이탈하지 않도록 차단한다.
+const AGY_PAID_GEMINI_PROVIDERS=new Set(['google-vertex','google']);
+const AGY_BLOCKED_PAID_THINKING=new Set(['minimal']);
+function splitModelSpec(model){
+ const raw=String(model??'').trim();
+ const slash=raw.lastIndexOf('/');
+ if(slash>0)return {prefix:raw.slice(0,slash).trim().toLowerCase(),id:raw.slice(slash+1).trim().toLowerCase()};
+ return {prefix:'',id:raw.toLowerCase()};
+}
+export function agyPaidFallbackBlocked({enabled=false,provider,model,thinking}={}){
+ if(!enabled)return false;
+ const {prefix,id}=splitModelSpec(model);
+ const effectiveProvider=String(provider??'').trim().toLowerCase()||prefix;
+ if(!AGY_PAID_GEMINI_PROVIDERS.has(effectiveProvider))return false;
+ if(!/^gemini-/.test(id))return false;
+ return AGY_BLOCKED_PAID_THINKING.has(String(thinking??'').trim().toLowerCase());
+}
+export function agyFallbackBlockedLabel({thinking='minimal'}={}){
+ const level=String(thinking||'minimal').trim().toLowerCase();
+ return `AGY 미지원 추론 수준(${level}) · 유료 Vertex/Google 폴백 차단 (low 이상 권장 · routing.agyFirst: false)`;
+}
+export function agyFallbackBlockedError({model,thinking='minimal'}={}){
+ const level=String(thinking||'minimal').trim().toLowerCase();
+ const {id}=splitModelSpec(model);
+ const target=[id||model,level].filter(Boolean).join(' ');
+ return `AGY 미지원 추론 수준(${level}) · 유료 Vertex/Google 폴백 차단${target?` [${target}]`:''} — AGY 구독이 켜진 상태(routing.agyFirst)에서는 ${level} 추론 수준을 유료 Vertex/Google API로 자동 폴백하지 않습니다. 추론 수준을 low 이상으로 올리세요(routing.agyFirst: false는 모든 Gemini 호출을 유료 API로 전환하므로 주의).`;
+}
 // AGY 구독의 3p 묶음(Claude·GPT) 대상은 Anthropic 연결의 Opus·Sonnet 5.5 새 위임 실행(읽기 전용 포함)이다.
 // 2026-12-11 실측(agy 1.5.28): agy acp의 claude-opus-5-5-high는 readOnly(mode:'plan'+default-deny)에서 run_command를 거절하고 작업 폴더 파일을 건드리지 않았다(AGY 무확인 계획 파일 등 AGY 자체 제한은 Gemini readOnly와 동일).
 // AGY CLI(1.5.28 실측)는 Opus·Sonnet 5.5에 low·medium·high만 제공하므로, Claude Code CLI가 불가해 AGY 3p로 넘어올 때 xhigh는 high로 매핑한다(max는 제외).
-// 앞 대화에 기대는 실행(continuation)과 Fable은 대상이 아니다.
+// 앞 대화에 기대는 실행(continuation)과 Fable은 대상이 아니다. Opus·Sonnet 5.6은 agy 1.6.1이 'invalid model selection'으로 거절해(2026-12-22 실측) 넣지 않는다.
 const AGY_3P_MODEL=/^claude-(?:opus|sonnet)-5-5$/;
 const AGY_3P_LEVELS={low:'low',medium:'medium',high:'high',xhigh:'high'};
 export const isAgy3pModel=model=>AGY_3P_MODEL.test(model??'');
@@ -47,8 +74,9 @@ export function agyExecutable({env=process.env,configured}={}){
 // ADE의 .env가 실은 그 자격과 다른 공급자의 키, AGY_ACP_* 오버라이드(키링 로그인 은폐 방지, Orca 참고)를 빼고 띄워
 // 로그인이 풀렸을 때는 실패해서 다음 연결로 넘어가게 한다.
 // gcloud가 사용자 폴더에 둔 기본 자격 파일은 이것으로 막지 못한다(doctor가 알린다).
-const WITHHELD=/^(?:GOOGLE_|GCLOUD_|CLOUDSDK_|GEMINI_API_KEY$|ANTHROPIC_|OPENAI_|ADE_MCP_TOOL_|AGY_ACP_)/i;
-export const agyEnvironment=(base=process.env)=>Object.fromEntries(Object.entries(base).filter(([name])=>!WITHHELD.test(name)));
+// AGY_CLI_DISABLE_AUTO_UPDATE=true: 비대화·백그라운드 호출이 주기적 자동 업데이트 데몬을 띄우며 Windows Terminal 창을 깜빡이는 것을 막는다.
+const WITHHELD=/^(?:GOOGLE_|GCLOUD_|CLOUDSDK_|GEMINI_API_KEY$|ANTHROPIC_|OPENAI_|ADE_MCP_TOOL_|AGY_ACP_|AGY_CLI_DISABLE_AUTO_UPDATE$)/i;
+export const agyEnvironment=(base=process.env)=>({...Object.fromEntries(Object.entries(base).filter(([name])=>!WITHHELD.test(name))),AGY_CLI_DISABLE_AUTO_UPDATE:'true'});
 
 // AGY가 한 번 저장한 gemini-api-key·agent-platform 인증 방식을 cache/acp-auth-state.json에 남겨
 // 이후 Google 구독 세션까지 덮어쓰는 사례(Orca #56912)를 막기 위해, 해당 오버라이드만 비파괴 백업으로 비운다.
@@ -408,8 +436,12 @@ export function forgetAgyExhausted(runtimeDir,model){
 /**
  * 설정이 켜져 있고 AGY가 가질 수 있는 Gemini 모델이면 AGY로 먼저 보낸다. provider는 고른 연결의 Pi 공급자 ID다.
  * 'ok'가 아니면 부르는 쪽이 기존 연결로 보낸다. 'skipped'는 AGY 대상이 아니라는 뜻이고 알릴 것이 없다.
+ * 'blocked'는 AGY 미지원 추론 수준(minimal)의 유료 Vertex/Google 자동 폴백 차단이다.
  */
 export async function tryAgyFirst({enabled,exe,runtimeDir,provider,model,thinking,prompt,cwd,onStep,timeoutMs,signal,reserveRatio=DEFAULT_RESERVE_RATIO,now=Date.now,run=runAgyTurn}){
+ if(agyPaidFallbackBlocked({enabled,provider,model,thinking})){
+  return {status:'blocked',model:splitModelSpec(model).id||model,thinking:String(thinking).trim().toLowerCase(),message:agyFallbackBlockedError({model,thinking})};
+ }
  const id=agyModelId(model,thinking);
  if(!enabled||!id||!AGY_FIRST_PROVIDERS.includes(provider))return {status:'skipped'};
  if(!exe)return {status:'missing',model:id,message:'실행 파일을 찾지 못했습니다.'};
@@ -477,7 +509,7 @@ export async function tryAgy3pReview({enabled,exe,runtimeDir,provider,model,thin
  }catch(error){return {status:'failed',model:id,message:error.message};}
 }
 
-const REASON={exhausted:'AGY 한도 소진',reserve_low:'AGY 주간 예비 한도 미만',five_hour_low:'AGY 5시간 한도 부족',usage_unknown:'AGY 사용량 미확인',unsupported:'AGY에 없는 모델',logged_out:'AGY 로그인 없음',denied:'AGY 도구 거절',empty:'AGY 빈 응답',timeout:'AGY 응답 지연',missing:'AGY 실행 파일 없음',handback:'AGY가 넘김'};
+const REASON={exhausted:'AGY 한도 소진',reserve_low:'AGY 주간 예비 한도 미만',five_hour_low:'AGY 5시간 한도 부족',usage_unknown:'AGY 사용량 미확인',unsupported:'AGY에 없는 모델',blocked:'AGY 미지원 추론 수준 · 유료 Vertex 폴백 차단',logged_out:'AGY 로그인 없음',denied:'AGY 도구 거절',empty:'AGY 빈 응답',timeout:'AGY 응답 지연',missing:'AGY 실행 파일 없음',handback:'AGY가 넘김'};
 const recheckText=recheckAt=>{
  const d=new Date(recheckAt),sameDay=d.toDateString()===new Date().toDateString();
  return sameDay?d.toLocaleTimeString('ko-KR',{hour:'2-digit',minute:'2-digit'}):d.toLocaleString('ko-KR',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'});

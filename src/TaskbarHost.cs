@@ -3,7 +3,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows.Automation;
 
-namespace AdeNext;
+namespace AdeBlue;
 
 sealed record TaskbarSnapshot(
     IntPtr TaskbarHwnd,
@@ -73,9 +73,9 @@ static class TaskbarHost
     [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
     [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, EnumWindowsProc callback, IntPtr lParam);
     [DllImport("user32.dll")] internal static extern bool IsWindowVisible(IntPtr hWnd);
-    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")] internal static extern bool IsIconic(IntPtr hWnd);
     [DllImport("user32.dll")] static extern bool IsZoomed(IntPtr hWnd);
-    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] internal static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr hWnd, uint cmd);
     [DllImport("user32.dll")] internal static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr hWnd, StringBuilder buffer, int maxCount);
@@ -89,6 +89,19 @@ static class TaskbarHost
     [DllImport("shell32.dll")] static extern UIntPtr SHAppBarMessage(uint dwMessage, ref APPBARDATA pData);
     [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
     [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out Native.Rect pvAttribute, int cbAttribute);
+
+    // 전경을 쥔 우리 창을 닫거나 바탕화면에 붙이기 전에, 쓰던 창부터 차례로 전경을 돌려준다. 모두 없어졌으면 바탕화면에 준다. 받은 창을 답한다.
+    internal static IntPtr ReturnForeground(IntPtr own, params IntPtr[] before)
+    {
+        foreach (var window in before.Append(Native.GetShellWindow()))
+        {
+            if (window == IntPtr.Zero || window == own || !Native.IsWindow(window) || !IsWindowVisible(window) || IsIconic(window)) continue;
+            // 그 사이 바탕화면에 붙은 할 일 위젯이면 Windows가 거절하므로 다음 창으로 넘어간다.
+            SetForegroundWindow(window);
+            if (GetForegroundWindow() != own) return window;
+        }
+        return IntPtr.Zero;
+    }
 
     internal static bool RegisterAppBarCallback(IntPtr hwnd)
     {
@@ -541,7 +554,7 @@ sealed class TaskbarProbeWorker : IDisposable
     {
         currentScreen = initialScreen;
         this.onSnapshot = onSnapshot;
-        thread = new Thread(Loop) { IsBackground = true, Name = "AdeNext-TaskbarProbe" };
+        thread = new Thread(Loop) { IsBackground = true, Name = "AdeBlue-TaskbarProbe" };
         thread.SetApartmentState(ApartmentState.MTA);
         thread.Start();
     }

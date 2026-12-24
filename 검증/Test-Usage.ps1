@@ -1,4 +1,4 @@
-﻿param([string]$TestDirectory = (Join-Path ([IO.Path]::GetTempPath()) ('adenext-usage-qa-' + [Guid]::NewGuid().ToString('N'))))
+﻿param([string]$TestDirectory = (Join-Path ([IO.Path]::GetTempPath()) ('adeblue-usage-qa-' + [Guid]::NewGuid().ToString('N'))))
 # Keep existing runtime and data paths rooted at the project after moving this test.
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $ErrorActionPreference='Stop'
@@ -23,10 +23,14 @@ try {
     try{Publish $value}catch{$rejected=$true}
     Assert ($rejected -and (Get-FileHash -LiteralPath $path).Hash -eq $before.Hash) 'Invalid percentage rejected; last good file preserved'
     $value.windows[0].usedPercent=4;$value.observedAt=$stamp.AddMinutes(-1).ToString('o');$rejected=$false
-    try{Publish $value}catch{$rejected=$true}
-    Assert ($rejected -and (Get-FileHash -LiteralPath $path).Hash -eq $before.Hash) 'Older reading rejected; last good file preserved'
+    try{Publish $value}catch{$rejected=$_.Exception.Message}
+    # 위젯은 이 문구를 '예약 작업이 먼저 게시함'으로 읽는다(TaskbarUsagePopup.cs의 RunOneAsync).
+    Assert ($rejected -ceq 'Refusing older usage reading' -and (Get-FileHash -LiteralPath $path).Hash -eq $before.Hash) 'Older reading rejected; last good file preserved'
+    $kept=$read.observedAt
     $value.observedAt=$stamp.AddSeconds(1).ToString('o');$value.status='error';$value.windows=@();$value.detail='연결 실패';Publish $value
     $read=Read 'claude'
+    # 위젯은 관측 시각이 글자 그대로 같은지로 그 뒤에 성공했는지를 가린다(UsageRefresher.FailureOf).
+    Assert ($read.observedAt -ceq $kept) 'Refresh failure keeps the observation time text unchanged'
     Assert ($read.status -eq 'error' -and $read.windows[0].usedPercent -eq 4 -and [DateTimeOffset]::Parse($read.observedAt).ToUnixTimeMilliseconds() -eq $stamp.ToUnixTimeMilliseconds()) 'Refresh failure preserves verified number and actual observation time'
     # 설정의 다른 사용량 줄(widget.usage의 id)은 따로 쓰이고 Claude 파일을 건드리지 않는다.
     $value=[ordered]@{schemaVersion=1;provider='local';kind='subscription';status='ok';observedAt=$stamp.ToString('o');windows=@(@{label='5시간';usedPercent=3;resetAt=$null;resetLabel='첫 사용부터 시작'},@{label='주간';usedPercent=7;resetAt=$null;resetLabel='월요일 오전 6:00'});detail='5시간 3% · 주간 7%';source='manual'}

@@ -218,3 +218,123 @@ test('a monitor that missed more than a megabyte of events reconnects once and s
   assert.equal(opens - before, 1, 'the stream is opened again once, not every few seconds');
   assert.equal(await page.textContent('#connection-text'), '실시간 연결됨');
 });
+
+// 화면만 띄우고 API와 SSE는 검사가 정한다. 목록 응답을 붙잡아 두거나 이벤트를 원하는 순간에 넣을 수 있다.
+async function monitorPage(t, { threads, details = {}, onThreads = () => {} }, query = '') {
+  const browser = await chromium.launch({ headless: true });
+  t.after(() => browser.close());
+  const server = http.createServer(async (req, res) => {
+    const name = req.url.split('?')[0].slice(1);
+    try {
+      const body = await fs.readFile(new URL('../public/' + name, import.meta.url));
+      res.setHeader('Content-Type', ({ js: 'text/javascript', css: 'text/css', html: 'text/html' }[name.split('.').pop()] || 'text/plain') + '; charset=utf-8');
+      res.end(body);
+    } catch { res.writeHead(404); res.end(); }
+  });
+  await listenSafe(server);
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  page.setDefaultTimeout(6000);
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.name + ': ' + error.message));
+  await page.addInitScript(() => {
+    window.SharedWorker = undefined;
+    window.EventSource = class { constructor() { window.events = this; setTimeout(() => this.onopen?.({}), 0); } close() {} };
+  });
+  const projects = ['a', 'b', 'c'].map(id => ({ id, name: '프로젝트 ' + id, path: '/p/' + id }));
+  await page.route('**/api/**', async route => {
+    const url = new URL(route.request().url());
+    if (url.pathname === '/api/state') return route.fulfill({ json: { projects, workers: [], tasks: [], artifacts: [], providers: [], seq: 1 } });
+    if (url.pathname === '/api/threads') {
+      const project = url.searchParams.get('project');
+      await onThreads(project);
+      const list = threads.filter(item => !project || item.projectId === project);
+      return route.fulfill({ json: { threads: list, counts: { all: list.length, running: 0, failed: 0 }, nextCursor: null } }).catch(() => {});
+    }
+    if (url.pathname === '/api/artifact/open') return route.fulfill({ json: { id: 'file', projectId: 'a', name: 'note.txt', path: 'note.txt', kind: 'text', url: '/note.txt', version: 1 } });
+    if (url.pathname === '/api/files') return route.fulfill({ json: { entries: [{ name: 'note.txt', path: 'note.txt', directory: false, type: 'file' }] } });
+    const detail = details[decodeURIComponent(url.pathname.replace('/api/threads/', ''))];
+    return route.fulfill({ json: detail ?? { ok: true } });
+  });
+  await page.route('**/note.txt*', route => route.fulfill({ contentType: 'text/plain', body: '파일 내용' }));
+  await page.goto('http://127.0.0.1:' + server.address().port + '/monitor.html' + query);
+  await page.waitForFunction(() => document.querySelector('#connection')?.classList.contains('online'));
+  return { page, errors, emit: event => page.evaluate(value => window.events.onmessage({ data: JSON.stringify(value) }), event) };
+}
+const at = '2026-12-24T01:00:00.000Z';
+const row = (id, projectId, extra = {}) => ({ id, projectId, kind: 'conversation', conversationKey: id, title: '대화 ' + id, status: 'completed', startedAt: at, endedAt: at, children: [], opinions: 0, tasks: 0, artifacts: 0, unread: false, hasFailure: false, ...extra });
+
+for (const [name, query, viewingFile, hideByFilter] of [
+  ['a conversation', '', false, false],
+  ['a file opened over a conversation', '?project=a', true, false],
+  ['a conversation tab the user asked for', '?tab=conversation', false, false],
+  ['a conversation hidden by a filter', '', false, true],
+]) {
+  test('a first instruction in ' + name + ' carries the reader over to the instruction that replaced the row', async t => {
+    const keepsTab = query.includes('tab=');
+    const old = row('conv', 'a'), next = row('run:w:r', 'a', { kind: 'instruction', workerId: 'w', runId: 'r', conversationKey: 'conv', title: '새 지시', status: 'running', endedAt: null });
+    const messages = [{ role: 'user', text: '예전 질문', at }];
+    const detail = { requestedId: 'run:w:r', seq: 10, thread: next, conversation: { key: 'conv', title: '대화' }, artifacts: [], messages: [...messages, { role: 'user', text: '새 지시', at }],
+      participants: [{ ...next, role: 'director', instruction: '새 지시', output: '새 지시의 응답', files: [], interventions: [], toolCount: 0, events: [] }] };
+    let emptyList = false;
+    const listThreads = [old];
+    const f = await monitorPage(t, { threads: listThreads, details: {
+      conv: { requestedId: 'conv', seq: 1, thread: old, conversation: { key: 'conv', title: '대화' }, participants: [], artifacts: [], messages }, 'run:w:r': detail,
+    }, onThreads: async () => { if (emptyList) listThreads.length = 0; } }, query);
+    const { page } = f;
+    await page.locator('.conv-user-text', { hasText: '예전 질문' }).waitFor();
+    if (hideByFilter) {
+      emptyList = true;
+      await page.locator('#filter-chips button[data-filter="running"]').click();
+      await page.waitForFunction(() => document.querySelectorAll('.thread-item').length === 0);
+    }
+    if (viewingFile) {
+      await page.evaluate(() => document.querySelector('[data-mode="files"]').click());
+      await page.locator('#file-list button', { hasText: 'note.txt' }).first().click();
+      await page.locator('.file-close-btn').waitFor();
+    }
+    await f.emit({ seq: 9, type: 'session', projectId: 'a', session: { id: 'run:w:r', kind: 'instruction', workerId: 'w', runId: 'r', projectId: 'a', conversationId: 'conv', title: '새 지시', status: 'running', startedAt: at } });
+    if (viewingFile) {
+      await page.waitForTimeout(300);
+      assert.equal(await page.locator('.file-close-btn').count(), 1, 'the open file is not taken away');
+      await page.locator('.file-close-btn').click();
+    }
+    await page.waitForFunction(() => document.querySelector('#session-reader').dataset.loadedKey === 'run:w:r');
+    if (keepsTab) await page.locator('.conv-user-text', { hasText: '새 지시' }).waitFor();
+    else {
+      await page.locator('.run-output-stream', { hasText: '새 지시의 응답' }).waitFor();
+      await f.emit({ seq: 11, type: 'output', projectId: 'a', workerId: 'w', runId: 'r', delta: ' 이어서 흐름' });
+      await page.locator('.run-output-stream', { hasText: '이어서 흐름' }).waitFor();
+    }
+    assert.equal(await page.locator('.r-tab.active').getAttribute('data-tab'), keepsTab ? 'conversation' : 'response');
+    assert.deepEqual(f.errors, []);
+  });
+}
+
+test('switching projects or going back faster than the list loads raises no error', async t => {
+  let release, held = 0;
+  let gate = null;
+  const f = await monitorPage(t, { threads: [row('ta', 'a'), row('tb', 'b'), row('tc', 'c')], onThreads: async project => { if (gate && project) { held++; await gate; } } });
+  const { page } = f;
+  const hold = () => { held = 0; gate = new Promise(resolve => { release = resolve; }); };
+  const settle = async () => { release(); gate = null; await page.waitForTimeout(400); };
+  const until = async count => { for (let i = 0; i < 100 && held < count; i++) await page.waitForTimeout(20); assert.ok(held >= count, held + ' list requests held'); };
+  const pick = async id => { await page.locator('#project-picker').click(); await page.locator('.project-option[data-project="' + id + '"]').click(); };
+  const clean = async (label, thread) => {
+    assert.equal(await page.locator('#notice').isHidden(), true, label + ': ' + await page.locator('#notice').textContent());
+    assert.deepEqual(f.errors, [], label);
+    assert.deepEqual(await page.locator('.thread-item').evaluateAll(items => items.map(item => item.dataset.threadId)), [thread], label);
+  };
+  await page.locator('.thread-item').first().waitFor();
+
+  hold();
+  await pick('a'); await until(1); await pick('b'); await until(2); await pick('c'); await until(3);
+  await settle();
+  await clean('project picker', 'tc');
+
+  hold();
+  await page.evaluate(() => history.back()); await until(1);
+  await page.evaluate(() => history.back()); await until(2);
+  await settle();
+  await clean('history', 'ta');
+});

@@ -23,7 +23,7 @@ const sampleTodo = () => ({
     { id: 'user-1', project: '블로그', action: '휴대폰 실기 확인', reason: '실기 검증 대기', status: 'decision', confidence: 'high', evidence: 'Pi (2026-12-09)', projectPath: 'D:\\Projects\\Blog', threadId: 't-1' },
     { project: '가계부', action: '카드 내역 내려받기' },
   ],
-  codexActions: [{ id: 'agent-1', project: 'ADE-next', action: '라우팅 개편', status: 'next', projectPath: 'D:\\Projects\\Agent' }],
+  codexActions: [{ id: 'agent-1', project: 'ADE-Blue', action: '라우팅 개편', status: 'next', projectPath: 'D:\\Projects\\Agent' }],
 });
 
 function fakeKv() {
@@ -116,7 +116,7 @@ test('공식 MCP SDK 클라이언트가 Worker에 붙어 도구를 찾고 할 �
   const client = new Client({ name: 'test', version: '1' });
   await client.connect(new StreamableHTTPClientTransport(url, { requestInit: { headers: { authorization: `Bearer ${READ_KEY}` } } }));
   t.after(() => client.close());
-  assert.equal(client.getServerVersion().name, 'ade-next-widget-todo');
+  assert.equal(client.getServerVersion().name, 'ade-blue-widget-todo');
   const { tools } = await client.listTools();
   assert.deepEqual(tools.map(tool => tool.name), ['get_widget_todos']);
   assert.equal(tools[0].annotations.readOnlyHint, true);
@@ -138,7 +138,7 @@ test('동기화 폴더로 내보내기: 줄인 .json과 읽기용 .md를 쓰고,
   const drive = path.join(root, 'drive');
   fs.mkdirSync(drive);
   fs.writeFileSync(source, JSON.stringify(sampleTodo()));
-  const folder = path.join(drive, 'ADE Next');
+  const folder = path.join(drive, 'ADE Blue');
   const settingsPath = path.join(root, 'none.json');
   const run = (extra = {}) => publishTodo({ sourcePath: source, dataDir, cloudFolder: folder, settingsPath, ...extra });
 
@@ -149,9 +149,9 @@ test('동기화 폴더로 내보내기: 줄인 .json과 읽기용 .md를 쓰고,
   assert.equal(json.todo.userActions.length, 2);
   assert.ok(!JSON.stringify(json).includes('projectPath'));
   const md = fs.readFileSync(path.join(folder, `${EXPORT_NAME}.md`), 'utf8');
-  assert.match(md, /^# ADE Next 위젯의 '오늘의 할 일'/);
+  assert.match(md, /^# ADE Blue 위젯의 '오늘의 할 일'/);
   assert.match(md, /## 요청함 작성 안내/);
-  assert.match(md, /ADE Next 요청함\.json/);
+  assert.match(md, /ADE Blue 요청함\.json/);
   assert.ok(!md.includes('분 전'), '파일에는 지난 시간을 적지 않는다');
   assert.deepEqual(fs.readdirSync(folder).sort(), [`${EXPORT_NAME}.json`, `${EXPORT_NAME}.md`], '임시 파일이 남지 않는다');
 
@@ -163,7 +163,7 @@ test('동기화 폴더로 내보내기: 줄인 .json과 읽기용 .md를 쓰고,
   fs.writeFileSync(source, JSON.stringify(changed));
   assert.equal((await run()).folder.status, 'written');
 
-  const missing = await publishTodo({ sourcePath: source, dataDir, cloudFolder: path.join(root, 'no-drive', 'ADE Next'), settingsPath });
+  const missing = await publishTodo({ sourcePath: source, dataDir, cloudFolder: path.join(root, 'no-drive', 'ADE Blue'), settingsPath });
   assert.equal(missing.status, 'error');
   assert.match(missing.folder.reason, /상위가 없습니다/);
   assert.ok(!fs.existsSync(path.join(root, 'no-drive')), '동기화 드라이브가 없으면 폴더를 만들지 않는다');
@@ -239,7 +239,7 @@ test('요청함 처리 결과(processedRequests) 내보내기 및 folderHash/wor
   const source = path.join(root, 'priorities.json');
   const dataDir = path.join(root, 'data');
   const drive = path.join(root, 'drive');
-  const folder = path.join(drive, 'ADE Next');
+  const folder = path.join(drive, 'ADE Blue');
   const settingsPath = path.join(root, 'todo-connector.json');
   fs.mkdirSync(dataDir, { recursive: true });
   fs.mkdirSync(drive, { recursive: true });

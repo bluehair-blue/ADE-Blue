@@ -3,8 +3,8 @@ $ErrorActionPreference='Stop'
 $adeRoot=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $widgetRoot=[IO.Path]::GetFullPath((Join-Path $adeRoot '..'))
 . (Join-Path $widgetRoot 'Settings.ps1')
-$settings=Get-AdeNextSettings
-$widgetExe=Join-Path $widgetRoot 'app\AdeNext.exe'
+$settings=Get-AdeBlueSettings
+$widgetExe=Join-Path $widgetRoot 'app\AdeBlue.exe'
 $configFile=Join-Path $widgetRoot 'data\ade-integration.json'
 $launcher=Join-Path $adeRoot 'start-pi.cmd'
 foreach($file in @($widgetExe,$configFile,$launcher)){if(!(Test-Path -LiteralPath $file -PathType Leaf)){throw ('Missing current file: '+$file)}}
@@ -13,10 +13,10 @@ $runtime=$settings.runtimeDir
 $url='http://127.0.0.1:'+$settings.port
 if(!$config.runtimeDir -or [IO.Path]::GetFullPath($config.runtimeDir) -ne $runtime){throw 'The widget must use the existing ADE runtime directory.'}
 if(!$config.enabled -or [IO.Path]::GetFullPath($config.appRoot) -ne $adeRoot -or [IO.Path]::GetFullPath($config.launcher) -ne $launcher -or $config.monitorUrl -ne ($url+'/monitor.html')){throw 'Current widget integration does not match this ADE installation. No files or processes were changed.'}
-$task=Get-ScheduledTask -TaskName 'ADE Next Widget' -ErrorAction Stop
+$task=Get-ScheduledTask -TaskName 'ADE Blue Widget' -ErrorAction Stop
 if(@($task.Actions).Count -ne 1 -or $task.Actions[0].Execute -ne $widgetExe -or $task.Actions[0].WorkingDirectory -ne $widgetRoot){throw 'The scheduled widget task does not point to the current application.'}
-$widgets=@(Get-CimInstance Win32_Process -Filter "Name = 'AdeNext.exe'" | Where-Object {$_.ExecutablePath -eq $widgetExe})
-if($widgets.Count -ne 1){throw 'Expected one running current ADE Next widget. Start it before opening Pi and ADE.'}
+$widgets=@(Get-CimInstance Win32_Process -Filter "Name = 'AdeBlue.exe'" | Where-Object {$_.ExecutablePath -eq $widgetExe})
+if($widgets.Count -ne 1){throw 'Expected one running current ADE Blue widget. Start it before opening Pi and ADE.'}
 if($ExpectedPid -and $widgets[0].ProcessId -ne $ExpectedPid){throw 'The current widget does not match ExpectedPid.'}
 $health=$null
 try{$health=Invoke-RestMethod ($url+'/api/health') -TimeoutSec 2}catch{}

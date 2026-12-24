@@ -1,8 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {EventEmitter} from 'node:events';
 import {PassThrough} from 'node:stream';
-import {runAgyAcpTurn,createAgyAcpClient,evaluateAcpPermission} from '../src/agy-acp-client.mjs';
+import {classifyAcpError,runAgyAcpTurn,runIsolatedAgyTurn,createAgyAcpClient,evaluateAcpPermission,ISOLATED_HEADLESS_AGY_SETTINGS} from '../src/agy-acp-client.mjs';
+import {AGY_TIMEOUT_MS} from '../src/agy-cli.mjs';
+import {runLockedAgyTurn} from '../../todo-sync/review-todo.mjs';
 import {createAgyStepReader,settleAgyRun} from '../src/agy-worker.mjs';
 
 // 가짜 ACP 클라이언트. script(onUpdate, onGuardBlock)가 한 턴 동안의 갱신을 내보내고 session/prompt의 결과를 돌려준다.
@@ -102,14 +107,14 @@ function fakeAgy({answer,exitDelayMs=20}){
  let agy;
  const spawnImpl=(exe,args,options)=>{
   if(exe==='taskkill.exe'){exit(agy);return new EventEmitter();}
-  state.spawned++;state.env=options?.env;
+  state.spawned++;state.args=args;state.env=options?.env;
   const child=agy=Object.assign(new EventEmitter(),{pid:4242,stdin:new PassThrough(),stdout:new PassThrough(),stderr:new PassThrough(),kill(){exit(child);}});
   const reply=(id,result)=>child.stdout.write(JSON.stringify({jsonrpc:'2.0',id,result})+'\n');
   let buffer='';child.stdin.setEncoding('utf8');
   child.stdin.on('data',chunk=>{buffer+=chunk;const lines=buffer.split('\n');buffer=lines.pop();for(const line of lines){if(!line.trim())continue;const msg=JSON.parse(line);state.sent.push(msg.method);answer(msg,reply,child);}});
   return child;
  };
- return {state,clientFactory:options=>createAgyAcpClient({...options,spawnImpl,exitWaitMs:2000})};
+ return {state,spawnImpl,clientFactory:options=>createAgyAcpClient({...options,spawnImpl,exitWaitMs:2000})};
 }
 const opening=(msg,reply)=>{
  if(msg.method==='initialize')reply(msg.id,{protocolVersion:1});
@@ -137,7 +142,7 @@ test('the AGY process carries the ADE mark for global AGY hooks and still gets n
   if(msg.method==='session/prompt')reply(msg.id,{stopReason:'end_turn'});
  }});
  await turn(fake,{env:{PATH:'bin',GOOGLE_APPLICATION_CREDENTIALS:'key.json',ANTHROPIC_API_KEY:'x'}});
- assert.deepEqual(fake.state.env,{PATH:'bin',ADE_AGY_ACP:'1'});
+ assert.deepEqual(fake.state.env,{PATH:'bin',AGY_CLI_DISABLE_AUTO_UPDATE:'true',ADE_AGY_ACP:'1'});
 });
 
 test('cancelling while AGY is still opening the session stops at once and waits for the process to exit',async()=>{
@@ -180,4 +185,191 @@ test('readOnly ACP permission gate default-denies commands and non-read tools, a
  assert.equal(res.status,'ok');
  assert.equal(seen.options.readOnly,true);
  assert.equal(seen.prompts[0].mode,'plan');
+});
+
+test('noTools denies even read/search tools ahead of readOnly, keeps default mode, rejects preface-only turn after denied tool, and maps cancel-after-deny to denied',async()=>{
+ const opts=[{optionId:'allow',kind:'allow_once'},{optionId:'deny',kind:'reject_once'}];
+ for(const toolCall of [
+  {name:'read_file',kind:'read'},
+  {name:'grep_search',kind:'search'},
+  {name:'search_web',kind:'fetch'},
+  {name:'run_command',kind:'execute',args:{CommandLine:'dir'}},
+ ]){
+  const d=evaluateAcpPermission({options:opts,toolCall},{readOnly:true,noTools:true});
+  assert.equal(d.allow,false,toolCall.name);
+  assert.equal(d.optionId,'deny',toolCall.name);
+  assert.equal(d.verdict.rule,'no_tools',toolCall.name);
+ }
+ // noTools에서 머리말만 쓰고 도구 시도가 거절된 채 끝나면 정식 답으로 오인하지 않고 denied로 넘긴다.
+ const prefaceOnly=fakeClient(async(onUpdate,onGuardBlock)=>{
+  onUpdate(text('자료를 확인하겠습니다.'));
+  onUpdate(tool('t1','read_file','in_progress'));
+  onGuardBlock({toolCall:{name:'read_file',kind:'read'},verdict:{decision:'deny',rule:'no_tools'}});
+  onUpdate(tool('t1','read_file','failed'));
+  return {stopReason:'end_turn'};
+ });
+ const prefRes=await runAgyAcpTurn({exe:'agy.exe',model:'gemini-4-hydrogen-low',prompt:'x',cwd:'C:\\p',readOnly:true,noTools:true,clientFactory:prefaceOnly.clientFactory});
+ assert.equal(prefRes.status,'denied');
+ assert.match(prefRes.message,/read_file/);
+ assert.equal(prefaceOnly.seen.prompts[0].mode,undefined);
+
+ // 도구 거절 뒤 새로 정식 답을 낸 경우는 ok이며, max_tokens이면 truncated:true를 싣는다.
+ const afterDeny=fakeClient(async(onUpdate,onGuardBlock)=>{
+  onUpdate(tool('t1','read_file','in_progress'));
+  onGuardBlock({toolCall:{name:'read_file',kind:'read'},verdict:{decision:'deny',rule:'no_tools'}});
+  onUpdate(tool('t1','read_file','failed'));
+  onUpdate(text('{"ok":true}'));
+  return {stopReason:'max_tokens'};
+ });
+ const afterRes=await runAgyAcpTurn({exe:'agy.exe',model:'gemini-4-hydrogen-low',prompt:'x',cwd:'C:\\p',readOnly:true,noTools:true,clientFactory:afterDeny.clientFactory});
+ assert.equal(afterRes.status,'ok');
+ assert.equal(afterRes.text,'{"ok":true}');
+ assert.equal(afterRes.truncated,true);
+ assert.deepEqual(afterRes.deniedActions,['read_file']);
+
+ // deny 옵션이 없어 cancelled가 돌아오더라도 사용자 취소가 아니라면 denied로 분류한다.
+ const cancelDenied=fakeClient(async(onUpdate,onGuardBlock)=>{
+  onGuardBlock({toolCall:{name:'read_file',kind:'read'},verdict:{decision:'deny',rule:'no_tools'}});
+  return {stopReason:'cancelled'};
+ });
+ const cdRes=await runAgyAcpTurn({exe:'agy.exe',model:'gemini-4-hydrogen-low',prompt:'x',cwd:'C:\\p',noTools:true,clientFactory:cancelDenied.clientFactory});
+ assert.equal(cdRes.status,'denied');
+ assert.match(cdRes.message,/read_file/);
+});
+
+test('ACP error classification prioritizes exhaustion over -32000, classifies error body before stderr, allows max_turn_requests, and rejects error stopReason',async()=>{
+ assert.equal(classifyAcpError(Error('RPC -32000: RESOURCE_EXHAUSTED (code 429)')),'exhausted');
+ assert.equal(classifyAcpError(Error('RPC -32000: not logged in')),'logged_out');
+
+ const maxTurn=fakeClient(async onUpdate=>{onUpdate(text('완료 답'));return {stopReason:'max_turn_requests'};});
+ const maxTurnRes=await runAgyAcpTurn({exe:'agy.exe',model:'gemini-4-hydrogen-low',prompt:'x',cwd:'C:\\p',clientFactory:maxTurn.clientFactory});
+ assert.equal(maxTurnRes.status,'ok');
+ assert.equal(maxTurnRes.text,'완료 답');
+
+ const badStop=fakeClient(async onUpdate=>{onUpdate(text('partial'));return {stopReason:'error'};});
+ const badRes=await runAgyAcpTurn({exe:'agy.exe',model:'gemini-4-hydrogen-low',prompt:'x',cwd:'C:\\p',clientFactory:badStop.clientFactory});
+ assert.equal(badRes.status,'failed');
+
+ // 오류 본문이 unsupported이면 stderr에 unrelated timeout 로그가 있어도 본문 분류를 유지한다.
+ const bodyWins=fakeAgy({answer:(msg,reply,child)=>{
+  if(opening(msg,reply))return;
+  if(msg.method==='session/prompt'){
+   child.stderr.write('transient retry timed out earlier\n');
+   child.stdout.write(JSON.stringify({jsonrpc:'2.0',id:msg.id,error:{code:-32602,message:'invalid model selection'}})+'\n');
+  }
+ }});
+ assert.equal((await turn(bodyWins)).status,'unsupported');
+
+ const earlyExit=fakeAgy({answer:(msg,_reply,child)=>{
+  if(msg.method==='initialize'){
+   child.stderr.write('You are not logged in to Antigravity.\n');
+   child.stdout.end();
+   child.emit('close',1);
+  }
+ }});
+ const exitRes=await turn(earlyExit);
+ assert.equal(exitRes.status,'logged_out');
+ assert.match(exitRes.message,/not logged in/i);
+});
+
+test('geminiDir passes --gemini-dir, omits ADE_AGY_ACP, cleans isolated auth override, and does not touch global acp-auth-state.json',async t=>{
+ const home=fs.mkdtempSync(path.join(os.tmpdir(),'ade-home-'));
+ const gdir=fs.mkdtempSync(path.join(os.tmpdir(),'ade-gdir-'));
+ t.after(()=>{fs.rmSync(home,{recursive:true,force:true});fs.rmSync(gdir,{recursive:true,force:true});});
+ const globalAuth=path.join(home,'.gemini','antigravity-cli','cache','acp-auth-state.json');
+ const isolatedAuth=path.join(gdir,'antigravity-cli','cache','acp-auth-state.json');
+ fs.mkdirSync(path.dirname(globalAuth),{recursive:true});
+ fs.mkdirSync(path.dirname(isolatedAuth),{recursive:true});
+ fs.writeFileSync(globalAuth,JSON.stringify({methodId:'gemini-api-key'}));
+ fs.writeFileSync(isolatedAuth,JSON.stringify({methodId:'gemini-api-key'}));
+ const fake=fakeAgy({answer:(msg,reply)=>{
+  if(opening(msg,reply))return;
+  if(msg.method==='session/prompt')reply(msg.id,{stopReason:'end_turn'});
+ }});
+ await turn(fake,{geminiDir:gdir,env:{PATH:'bin',USERPROFILE:home}});
+ assert.deepEqual(fake.state.args,['acp','--disable-telemetry','--gemini-dir',gdir]);
+ assert.deepEqual(fake.state.env,{PATH:'bin',USERPROFILE:home,AGY_CLI_DISABLE_AUTO_UPDATE:'true'});
+ assert.equal(fs.existsSync(globalAuth),true,'global auth state must not be touched when geminiDir is isolated');
+ assert.equal(fs.existsSync(isolatedAuth),false,'stale auth state inside isolated geminiDir should be cleared');
+ assert.equal(fs.existsSync(`${isolatedAuth}.bak`),true);
+});
+
+test('runIsolatedAgyTurn enforces isolation overrides, keeps fresh dirs, cleans up on throw, guards prefix and timeoutMs, and wires runLockedAgyTurn',async t=>{
+ const tmpRoot=fs.mkdtempSync(path.join(os.tmpdir(),'ade-iso-root-'));
+ t.after(()=>fs.rmSync(tmpRoot,{recursive:true,force:true}));
+ const staleDir=path.join(tmpRoot,'ade-iso-stale');
+ const freshDir=path.join(tmpRoot,'ade-iso-fresh');
+ const otherOldDir=path.join(tmpRoot,'other-old-dir');
+ fs.mkdirSync(staleDir);fs.mkdirSync(freshDir);fs.mkdirSync(otherOldDir);
+ const oldDate=new Date(Date.now()-48*60*60*1000);
+ fs.utimesSync(staleDir,oldDate,oldDate);
+ fs.utimesSync(otherOldDir,oldDate,oldDate);
+
+ let captured=null,seenSettings=null,rootPath=null;
+ const res=await runIsolatedAgyTurn({
+  exe:'agy.exe',model:'gemini-4-hydrogen-low',prompt:'검토',
+  cwd:'C:\\should-be-overridden',readOnly:false,noTools:false,timeoutMs:0,
+  prefix:'ade-iso-',tmpRoot,
+  runTurn:async input=>{
+   captured=input;
+   rootPath=path.dirname(input.cwd);
+   seenSettings=JSON.parse(fs.readFileSync(path.join(input.geminiDir,'antigravity-cli','settings.json'),'utf8'));
+   return {status:'ok',text:'완료'};
+  },
+ });
+ assert.equal(res.status,'ok');
+ assert.equal(fs.existsSync(staleDir),false,'stale directory over 24h should be swept');
+ assert.equal(fs.existsSync(freshDir),true,'fresh sibling directory under 24h must be preserved');
+ assert.equal(fs.existsSync(otherOldDir),true,'unrelated directory must never be swept');
+ assert.notEqual(captured.cwd,'C:\\should-be-overridden');
+ assert.equal(path.dirname(captured.geminiDir),rootPath);
+ assert.equal(captured.readOnly,true);
+ assert.equal(captured.noTools,true);
+ assert.equal(captured.timeoutMs,AGY_TIMEOUT_MS,'non-positive timeoutMs falls back to AGY_TIMEOUT_MS');
+ assert.deepEqual(seenSettings,ISOLATED_HEADLESS_AGY_SETTINGS);
+ assert.equal(fs.existsSync(rootPath),false,'isolated root directory is removed after run');
+
+ // 빈 접두사는 기본 안전 접두사로 대체되어 unrelated 오래된 폴더를 지우지 않는다.
+ let explicitTimeout=null;
+ await runIsolatedAgyTurn({
+  exe:'agy.exe',model:'gemini-4-hydrogen-low',prompt:'x',prefix:'',timeoutMs:12345,tmpRoot,
+  runTurn:async input=>{explicitTimeout=input.timeoutMs;return {status:'ok',text:'ok'};},
+ });
+ assert.equal(explicitTimeout,12345);
+ assert.equal(fs.existsSync(otherOldDir),true);
+
+ // runTurn이 예외를 던져도 failed를 돌려주고 임시 루트를 정리한다.
+ let thrownRoot=null;
+ const failedRes=await runIsolatedAgyTurn({
+  exe:'agy.exe',model:'gemini-4-hydrogen-low',prompt:'x',prefix:'ade-iso-',tmpRoot,
+  runTurn:async input=>{thrownRoot=path.dirname(input.cwd);throw new Error('boom');},
+ });
+ assert.equal(failedRes.status,'failed');
+ assert.match(failedRes.message,/boom/);
+ assert.equal(fs.existsSync(thrownRoot),false);
+
+ // todo-sync의 runLockedAgyTurn이 spawnImpl을 격리 ACP 클라이언트로 배선하고 prefix·timeoutMs·noTools를 전달하는지 확인.
+ const fake=fakeAgy({answer:(msg,reply,child)=>{
+  if(opening(msg,reply))return;
+  if(msg.method==='session/prompt'){
+   child.stdout.write(JSON.stringify({jsonrpc:'2.0',method:'session/update',params:{sessionId:'s1',update:text('{"ok":true}')}})+'\n');
+   reply(msg.id,{stopReason:'end_turn',usage:{inputTokens:10,outputTokens:2,totalTokens:12}});
+  }
+ }});
+ const todoSpawnRes=await runLockedAgyTurn({exe:'agy.exe',model:'gemini-4-hydrogen-medium',prompt:'{}',timeoutMs:5000,env:{PATH:'bin'},spawnImpl:fake.spawnImpl});
+ assert.equal(todoSpawnRes.status,'ok');
+ assert.equal(todoSpawnRes.text,'{"ok":true}');
+ assert.equal(fake.state.args[2],'--gemini-dir');
+ assert.match(path.basename(path.dirname(fake.state.args[3])),/^ade-todo-/);
+ assert.equal(fs.existsSync(path.dirname(fake.state.args[3])),false,'runLockedAgyTurn cleans up its temp root');
+
+ let todoCaptured=null;
+ const todoWired=await runLockedAgyTurn({
+  exe:'agy.exe',model:'gemini-4-hydrogen-medium',prompt:'{}',timeoutMs:15000,
+  runTurn:async input=>{todoCaptured=input;return {status:'ok',text:'{"ok":true}'};},
+ });
+ assert.equal(todoWired.status,'ok');
+ assert.match(path.basename(path.dirname(todoCaptured.cwd)),/^ade-todo-/);
+ assert.equal(todoCaptured.timeoutMs,15000);
+ assert.equal(todoCaptured.noTools,true);
 });

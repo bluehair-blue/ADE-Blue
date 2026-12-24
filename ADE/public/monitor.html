@@ -3,14 +3,14 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ADE · 관제</title>
-<script>try{document.documentElement.dataset.theme=localStorage.getItem('ade-monitor-theme')||(matchMedia('(prefers-color-scheme: light)').matches?'light':'dark')}catch{}</script>
+<title>ADE Blue · 관제</title>
+<script>try{var k='ade-monitor-theme',h=Boolean(window.chrome&&window.chrome.webview);if(h){try{localStorage.removeItem(k)}catch{}}var s=!h&&localStorage.getItem(k);if(s!=='light'&&s!=='dark')s=null;document.documentElement.dataset.theme=s||(matchMedia('(prefers-color-scheme: light)').matches?'light':'dark')}catch{document.documentElement.dataset.theme=matchMedia('(prefers-color-scheme: light)').matches?'light':'dark'}</script>
 <link rel="stylesheet" href="/design.css">
 </head>
 <body data-surface="monitor">
 <header class="app-header">
   <div class="header-left">
-    <span class="brand">ADE</span>
+    <span class="brand">ADE <span class="brand-accent">Blue</span></span>
     <div class="project-dropdown" id="project-dropdown">
       <button id="project-picker" class="project-picker" type="button" aria-haspopup="listbox" aria-expanded="false" title="모든 프로젝트">
         <span id="project-name">모든 프로젝트</span>
@@ -20,13 +20,13 @@
         <div class="project-menu-head">
           <input id="project-search" type="search" placeholder="프로젝트 찾기" aria-label="프로젝트 찾기" autocomplete="off">
         </div>
-        <div id="project-options" class="project-menu-list" role="listbox" aria-label="프로젝트 목록"></div>
+        <div id="project-options" class="project-menu-list scroll-cue" role="listbox" aria-label="프로젝트 목록"></div>
         <div class="project-menu-foot">
-          <button id="project-add" type="button">+ 프로젝트 추가…</button>
+          <button id="project-add" type="button"><span class="project-add-label">+ 프로젝트 추가…</span></button>
         </div>
       </div>
     </div>
-    <button id="project-resume" class="resume-btn" type="button" hidden>작업 이어가기</button>
+    <button id="project-resume" class="resume-btn" type="button" hidden>최근 작업</button>
   </div>
   <div class="header-right">
     <span id="connection" class="conn-badge online" role="status" title="실시간 연결됨">
@@ -41,28 +41,30 @@
 <main class="workspace">
   <aside class="master-pane" aria-label="작업 및 파일 탐색">
     <div class="master-controls">
-      <div class="mode-bar">
-        <div class="seg-switch" role="tablist" aria-label="탐색 모드">
-          <button id="mode-threads" data-mode="threads" class="active" type="button" role="tab" aria-selected="true">작업</button>
-          <button id="mode-files" data-mode="files" type="button" role="tab" aria-selected="false">파일</button>
-        </div>
+      <div class="seg-switch" role="tablist" aria-label="탐색 모드">
+        <button id="mode-threads" data-mode="threads" class="active" type="button" role="tab" aria-selected="true">작업</button>
+        <button id="mode-files" data-mode="files" type="button" role="tab" aria-selected="false">파일</button>
+      </div>
+      <div class="search-row">
         <input id="master-search" class="search-input" type="search" placeholder="지시 · 대화 · 결과물 찾기" aria-label="지시 · 대화 · 결과물 찾기" autocomplete="off">
       </div>
-      <div id="filter-chips" class="filter-chips" role="group" aria-label="상태 필터">
-        <button data-filter="all" class="chip active" type="button" aria-pressed="true">전체 <span id="count-all">0</span></button>
-        <button data-filter="running" class="chip" type="button" aria-pressed="false">진행 중 <span id="count-running">0</span></button>
-        <button data-filter="failed" class="chip err-chip" type="button" aria-pressed="false">실패 <span id="count-failed">0</span></button>
-        <button data-filter="uncopied" class="chip copy-chip" type="button" aria-pressed="false">미복사 <span id="count-uncopied">0</span></button>
+      <div class="master-context-row">
+        <div id="filter-chips" class="filter-chips" role="group" aria-label="상태 필터">
+          <button data-filter="all" class="chip active" type="button" aria-pressed="true"><span class="chip-label">전체</span><span id="count-all" class="chip-count">0</span></button>
+          <button data-filter="running" class="chip" type="button" aria-pressed="false"><span class="chip-label">진행 중</span><span id="count-running" class="chip-count">0</span></button>
+          <button data-filter="failed" class="chip err-chip" type="button" aria-pressed="false" data-zero="1"><span class="chip-label">실패</span><span id="count-failed" class="chip-count">0</span></button>
+          <button data-filter="uncopied" class="chip copy-chip" type="button" aria-pressed="false" data-zero="1"><span class="chip-label">미복사</span><span id="count-uncopied" class="chip-count">0</span></button>
+        </div>
+        <div id="file-heading" class="file-heading" hidden>
+          <button id="file-up" type="button">상위 폴더</button>
+          <span id="file-path" class="mono">/</span>
+        </div>
       </div>
     </div>
 
-    <div id="thread-list" class="thread-list" aria-label="지시 목록"></div>
+    <div id="thread-list" class="thread-list scroll-cue" aria-label="지시 목록"></div>
 
-    <div id="file-pane" class="file-pane" hidden>
-      <div class="file-heading">
-        <button id="file-up" type="button">상위 폴더</button>
-        <span id="file-path" class="mono">/</span>
-      </div>
+    <div id="file-pane" class="file-pane scroll-cue" hidden>
       <div id="file-list" aria-label="프로젝트 파일 목록"></div>
     </div>
 
@@ -76,21 +78,24 @@
       </div>
       <div class="reader-title-row">
         <h1 id="reader-title" class="reader-title">지시를 선택하면 상세 내용이 표시됩니다</h1>
-        <button id="session-resume" class="resume-btn" type="button" hidden>작업 이어가기</button>
+        <button id="session-resume" class="resume-btn primary-cta" type="button" hidden>이 세션 이어가기</button>
       </div>
       <div id="reader-meta" class="reader-meta"></div>
       <div id="participants-bar" class="participants-bar" hidden>
         <div id="participant-chips" class="participant-chips"></div>
         <button id="compare-opinions" class="compare-btn" type="button" hidden>의견 나란히 비교</button>
       </div>
-      <nav id="reader-tabs" class="reader-tabs" aria-label="지시 상세 탭">
-        <button data-tab="response" class="r-tab active" type="button">응답</button>
-        <button data-tab="tools" class="r-tab" type="button">지시 · 도구 <span id="tab-count-tools" class="tab-count"></span></button>
-        <button data-tab="artifacts" class="r-tab" type="button">결과물 <span id="tab-count-artifacts" class="tab-count"></span></button>
-        <button data-tab="conversation" class="r-tab" type="button">대화 <span id="tab-count-conversation" class="tab-count"></span></button>
-      </nav>
+      <div class="reader-tabs-bar">
+        <nav id="reader-tabs" class="reader-tabs" aria-label="지시 상세 탭">
+          <button data-tab="response" class="r-tab active" type="button"><span class="r-tab-label">응답</span></button>
+          <button data-tab="tools" class="r-tab" type="button"><span class="r-tab-label">지시 · 도구 <span id="tab-count-tools" class="tab-count"></span></span></button>
+          <button data-tab="artifacts" class="r-tab" type="button"><span class="r-tab-label">결과물 <span id="tab-count-artifacts" class="tab-count"></span></span></button>
+          <button data-tab="conversation" class="r-tab" type="button"><span class="r-tab-label">대화 <span id="tab-count-conversation" class="tab-count"></span></span></button>
+        </nav>
+        <span class="scroll-shortcut-hint" title="빠른 스크롤: Alt + ↓ / ↑ (한 화면) · Alt + End / Home (맨 아래·맨 위)">빠른 스크롤 <kbd>Alt + ↓</kbd></span>
+      </div>
     </div>
-    <div id="reader-body" class="reader-body">
+    <div id="reader-body" class="reader-body scroll-cue">
       <p class="empty">Pi 콘솔에 지시하면 여기에 나타납니다</p>
     </div>
   </section>
@@ -99,26 +104,36 @@
     <div class="preview-head">
       <span id="pinned-name" class="preview-name"></span>
       <div class="preview-actions">
-        <a id="pinned-external" class="copy-btn" target="_blank" rel="noopener">새 창</a>
-        <button id="pinned-refresh" class="copy-btn" type="button">새로고침</button>
-        <button id="pinned-close" class="copy-btn" type="button">닫기</button>
+        <a id="pinned-external" class="copy-btn ghost-btn" target="_blank" rel="noopener">새 창</a>
+        <button id="pinned-refresh" class="copy-btn ghost-btn" type="button">새로고침</button>
+        <span class="toolbar-sep" aria-hidden="true"></span>
+        <button id="pinned-close" class="copy-btn ghost-btn" type="button">닫기</button>
       </div>
     </div>
-    <div id="pinned-content" class="preview-content"></div>
+    <div id="pinned-content" class="preview-content scroll-cue"></div>
     <footer class="preview-foot">
-      <span id="pinned-path" class="mono preview-path"></span>
-      <button id="pinned-copy-path" class="copy-btn" type="button">경로 복사</button>
+      <button id="pinned-path" class="mono preview-path path-trigger" type="button" title="우클릭하거나 눌러 파일 메뉴 열기"></button>
+      <button id="pinned-copy-path" class="copy-btn ghost-btn" type="button">경로 복사</button>
     </footer>
   </aside>
 </main>
 
-<dialog id="settings" aria-label="설정">
+<dialog id="settings" class="scroll-cue" aria-label="설정">
   <div class="dialog-head">
     <h2>설정</h2>
     <button id="settings-close" type="button">닫기</button>
   </div>
   <div id="provider-settings" class="provider-table"></div>
+  <section class="shortcuts-section" aria-label="단축키 안내">
+    <h3>단축키</h3>
+    <dl class="shortcuts-list">
+      <div class="shortcut-row"><dt>한 화면 빠른 스크롤</dt><dd><kbd>Alt + ↓</kbd> / <kbd>Alt + ↑</kbd></dd></div>
+      <div class="shortcut-row"><dt>맨 아래 · 맨 위로 이동</dt><dd><kbd>Alt + End</kbd> / <kbd>Alt + Home</kbd></dd></div>
+      <div class="shortcut-row"><dt>파일 링크 메뉴</dt><dd>우클릭 · <kbd>Shift + F10</kbd></dd></div>
+    </dl>
+  </section>
   <div class="settings-actions">
+    <button id="theme-system" type="button">테마: 시스템 따르기</button>
     <button id="state-refresh" type="button">연결 상태 새로고침</button>
     <a id="history-download" href="/api/history?download=1" download>전체 이력 내려받기</a>
     <a id="bundle-download" href="/api/debug/bundle" download>진단 묶음 내려받기</a>
@@ -141,10 +156,11 @@
       <input id="new-project-path" placeholder="작업 공간 기준 경로나 전체 경로" autocomplete="off">
     </label>
     <p id="project-error" class="run-error" role="alert" hidden></p>
-    <button id="project-create" class="primary-link" type="submit">프로젝트 만들기</button>
+    <button id="project-create" class="primary-link primary-cta" type="submit">프로젝트 만들기</button>
   </form>
 </dialog>
 
+<div id="file-menu" class="file-menu" popover="manual" role="menu" aria-label="파일 동작 메뉴" hidden></div>
 <div id="notice" role="status" hidden></div>
 <script type="module" src="/monitor.js"></script>
 </body>

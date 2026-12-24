@@ -6,8 +6,10 @@ import {inside,resolveInside} from './library.mjs';
 import {localFileReference} from './pi-file-links.mjs';
 // 글로 읽을 수 있는 소스·설정 파일. 화면이 원문 그대로 보여 준다.
 const textFiles='txt|md|json|jsonl|csv|log|ya?ml|toml|ini|xml|js|mjs|cjs|ts|mts|cts|tsx|jsx|css|scss|vue|svelte|py|ps1|psm1|sh|bat|cmd|sql|rs|go|java|kt|cs|c|h|cpp|hpp|rb|php|lua|swift|diff|patch';
-const supported=new RegExp(`\\.(?:html?|png|jpe?g|gif|webp|svg|avif|pdf|mp4|webm|mp3|wav|${textFiles})$`,'i');
-const hidden=/(^|[\\/])(?:node_modules|\.git|\.env(?:\.[^\\/]*)?|\.agents|\.codex|\.claude|\.pi|credentials?|secrets?|auth\.json)([\\/]|$)/i;
+export const supported=new RegExp(`\\.(?:html?|png|jpe?g|gif|webp|svg|avif|pdf|mp4|webm|mp3|wav|${textFiles})$`,'i');
+export const hidden=/(^|[\\/])(?:node_modules|\.git|\.env(?:\.[^\\/]*)?|\.agents|\.codex|\.claude|\.pi|credentials?|secrets?|auth\.json)([\\/]|$)/i;
+export const isHiddenPath=rel=>hidden.test(String(rel??''));
+export const isSupportedPreviewFile=file=>supported.test(String(file??''));
 function artifactKey(projectId,relative){
  return projectId+'\0'+path.normalize(relative).toLowerCase();
 }

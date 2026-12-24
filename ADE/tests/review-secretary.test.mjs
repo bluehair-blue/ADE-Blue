@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {Readable} from 'node:stream';
-import {buildReviewRequest,readReviewFiles,runReview,main,parseReviewArgs,routeText,MAX_SOURCE_CHARS,MAX_TOTAL_CHARS,RETRY_DELAYS_MS,REVIEW_SYSTEM_PROMPT} from '../scripts/review-secretary.mjs';
+import {buildReviewRequest,readReviewFiles,runReview,main,parseReviewArgs,routeText,MAX_SOURCE_CHARS,MAX_TOTAL_CHARS,RETRY_DELAYS_MS,REVIEW_SYSTEM_PROMPT,USAGE} from '../scripts/review-secretary.mjs';
 
 const ok=text=>({stopReason:'stop',content:[{type:'thinking',thinking:'숨은 추론'},{type:'text',text}],usage:{input:10,output:5}});
 const failed=errorMessage=>({stopReason:'error',content:[],errorMessage,usage:{input:0,output:0}});
@@ -262,4 +262,63 @@ test('Opus 5.5 xhigh review falls back from Claude CLI to AGY(3p) before opening
  assert.equal(fallback.state.calls.length,1);
  assert.match(err2.text,/Claude CLI 한도 소진/);
  assert.match(err2.text,/AGY 5시간 잔여 4%/);
+});
+
+test('Opus and Sonnet 5.6 reviews skip AGY 3p and use the Anthropic connection when Claude CLI cannot answer',async t=>{
+ const {tryAgy3pReview}=await import('../src/agy-cli.mjs');
+ const quotaDir=tempDir(t);
+ for(const [model,thinking] of [['claude-opus-5-6','low'],['claude-opus-5-6','medium'],['claude-opus-5-6','high'],['claude-opus-5-6','xhigh'],['claude-sonnet-5-6','medium']]){
+  const label=`${model} ${thinking}`,fallback=fakeRuntime([ok('결론: API 폴백')]),out=sink(),err=sink();
+  const code=await main(['--ask','q','--model',`claude/${model}`,'--thinking',thinking],{
+   stdin:pipedInput(''),stdout:out,stderr:err,runtimeFactory:fallback.factory,
+   agyFirst:async()=>({status:'skipped'}),
+   claudeCliFirst:async()=>({status:'exhausted',model,message:'429 rate limit'}),
+   agy3pFirst:input=>tryAgy3pReview({enabled:true,exe:'agy.exe',runtimeDir:quotaDir,probe:async()=>{throw new Error('should not measure');},run:async()=>{throw new Error('should not spawn');},...input}),
+  });
+  assert.equal(code,0,label);assert.equal(out.text,'결론: API 폴백\n',label);
+  assert.deepEqual(fallback.state.models,[['claude',model]],label);assert.equal(fallback.state.calls[0].options.reasoning,thinking,label);
+  assert.match(err.text,/Claude CLI 한도 소진/,label);assert.doesNotMatch(err.text,/AGY \S+ 잔여|AGY 오류|AGY\(3p\) 구독\//,label);
+ }
+});
+
+test('the reviewer is told to leave out taste and speculation, and the usage names a level per change size for both models',()=>{
+ assert.ok(REVIEW_SYSTEM_PROMPT.split('\n').includes('재현 가능한 결함·계약 위반·회귀 위험만 보고하고, 스타일 취향·추측성 지적·사소한 리팩터링 제안은 제외한다.'));
+ assert.match(USAGE,/gemini\/gemini-4-neon은 소 medium, 중·대 high/);
+ assert.match(USAGE,/claude\/claude-opus-5-6은 소 low, 중 medium, 대 high/);
+ const defaults=parseReviewArgs(['--ask','q']);assert.deepEqual([defaults.provider,defaults.model,defaults.thinking],['gemini','gemini-4-neon','high']);
+});
+
+test('Gemini minimal review blocks paid Vertex fallback when agyFirst is enabled and runs normally when disabled',async t=>{
+ const {tryAgyFirst}=await import('../src/agy-cli.mjs');
+ const quotaDir=tempDir(t);
+ for(const modelArg of ['gemini/gemini-3.5-flash','google-vertex/gemini-3.5-flash','gemini/gemini-helium']){
+  let opened=0;
+  const out=sink(),err=sink();
+  const code=await main(['--ask','q','--model',modelArg,'--thinking','minimal'],{
+   stdin:pipedInput(''),stdout:out,stderr:err,
+   runtimeFactory:async options=>{opened++;return fakeRuntime([ok('never')]).factory(options);},
+   agyFirst:input=>tryAgyFirst({enabled:true,exe:'agy.exe',runtimeDir:quotaDir,run:async()=>{throw new Error('should not spawn');},...input}),
+   claudeCliFirst:async()=>({status:'skipped'}),
+   agy3pFirst:async()=>({status:'skipped'}),
+  });
+  assert.equal(code,1,modelArg);
+  assert.equal(opened,0,`${modelArg}: runtimeFactory must never open when Gemini minimal is blocked`);
+  assert.equal(out.text,'',modelArg);
+  assert.match(err.text,/검토 비서 실패: .+유료 Vertex\/Google 폴백 차단/,modelArg);
+  assert.match(err.text,/low 이상/,modelArg);
+  assert.match(err.text,/routing\.agyFirst/,modelArg);
+ }
+
+ // agyFirst가 꺼져 있으면(enabled: false) 기존 연결로 정상 실행한다.
+ const fallback=fakeRuntime([ok('결론: agyFirst 꺼짐 허용')]),out2=sink(),err2=sink();
+ const code2=await main(['--ask','q','--model','gemini/gemini-3.5-flash','--thinking','minimal'],{
+  stdin:pipedInput(''),stdout:out2,stderr:err2,
+  runtimeFactory:fallback.factory,
+  agyFirst:input=>tryAgyFirst({enabled:false,exe:'agy.exe',runtimeDir:quotaDir,run:async()=>{throw new Error('should not spawn');},...input}),
+  claudeCliFirst:async()=>({status:'skipped'}),
+  agy3pFirst:async()=>({status:'skipped'}),
+ });
+ assert.equal(code2,0);
+ assert.equal(out2.text,'결론: agyFirst 꺼짐 허용\n');
+ assert.equal(fallback.state.calls.length,1);
 });

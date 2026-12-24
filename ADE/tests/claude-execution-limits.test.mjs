@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {EventEmitter} from 'node:events';
 import {PassThrough} from 'node:stream';
-import {runClaude,nativeExecutionEnvironment,chromeAllowedTools,CLAUDE_NATIVE_TOOLS,CLAUDE_READ_ONLY_NATIVE_TOOLS,CLAUDE_READ_ONLY_DISALLOWED_TOOLS} from '../src/claude-runtime.mjs';
+import {runClaude,nativeExecutionEnvironment,chromeAllowedTools,claudeRuntimeSettings,CLAUDE_NATIVE_TOOLS,CLAUDE_READ_ONLY_NATIVE_TOOLS,CLAUDE_READ_ONLY_DISALLOWED_TOOLS} from '../src/claude-runtime.mjs';
 import {longOperationFetch} from '../src/long-operation-http.mjs';
 
 test('native Claude disables MCP idle cutoff and a cancelled bridge request stops only that tool',async t=>{
@@ -67,4 +67,17 @@ test('the Chrome connection is given to the Claude CLI only when the setting tur
  assert.ok(ro.args.includes('--no-chrome')&&!ro.args.includes('--chrome'));
  assert.ok(!ro.allowed.some(name=>name.includes('chrome')));
  assert.deepEqual(ro.args[ro.args.indexOf('--disallowedTools')+1].split(','),CLAUDE_READ_ONLY_DISALLOWED_TOOLS);
+ // 완료 검사 훅: 고치는 실행에는 싣고, 읽기 전용 실행은 훅을 모두 끈다.
+ const settingsOf=launched=>JSON.parse(launched.args[launched.args.indexOf('--settings')+1]);
+ assert.deepEqual(settingsOf(off),claudeRuntimeSettings({readOnly:false}));
+ assert.deepEqual(settingsOf(ro),{disableAllHooks:true,autoMemoryEnabled:false,disableClaudeAiConnectors:true});
+});
+
+test('Claude worker settings carry only the completion guard hooks, as a worker that denies instead of asking',()=>{
+ const settings=claudeRuntimeSettings({libraryRoot:'E:\\Library'});
+ assert.equal(settings.disableAllHooks,undefined);
+ const commands=Object.values(settings.hooks).flat().flatMap(group=>group.hooks.map(hook=>hook.command));
+ assert.ok(commands.length>=5&&commands.every(command=>/completion-guard\.mjs" claude --worker --library "E:\/Library"$/.test(command)),commands[0]);
+ assert.ok(settings.hooks.PreToolUse[0].matcher.split('|').includes('mcp__ade__terminal'));
+ assert.deepEqual(claudeRuntimeSettings({libraryRoot:''}),{disableAllHooks:true,autoMemoryEnabled:false,disableClaudeAiConnectors:true});
 });

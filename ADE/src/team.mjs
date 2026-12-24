@@ -2,14 +2,15 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import {ATTENTION_LEVELS,THINKING_LEVELS} from './team-tools.mjs';
 import {conversationKey} from './state-db.mjs';
-import {defaultSelection,requireSelection} from './connections.mjs';
+import {defaultSelection,providerOf,requireSelection} from './connections.mjs';
+import {agyPaidFallbackBlocked,agyFallbackBlockedError} from './agy-cli.mjs';
 // 워커를 만들기 전에 거절한 요청. 422는 "아무것도 내보내지 않았다"는 뜻으로 Pi 쪽이 구분해 읽는다.
 const rejected=message=>Object.assign(Error(message),{status:422,code:'TASK_REJECTED'});
 const active=new Set(['queued','starting','running','intervening','cancelling']);
 const busy=new Set(['starting','running','waiting_tool','cancelling']);
 const abortError=()=>Object.assign(Error('팀 작업 대기가 중지되었습니다.'),{name:'AbortError'});
 export class Team{
- constructor({store,workers,library,workerDefault=providers=>defaultSelection('worker',providers)}){Object.assign(this,{store,workers,library,workerDefault});store.state.tasks??=[];this.mainLocks=new Map();this.allocation=Promise.resolve();this.waiters=new Set();this.closed=false;
+ constructor({store,workers,library,workerDefault=providers=>defaultSelection('worker',providers),agyFirst=()=>false}){Object.assign(this,{store,workers,library,workerDefault,agyFirst});store.state.tasks??=[];this.mainLocks=new Map();this.allocation=Promise.resolve();this.waiters=new Set();this.closed=false;
   for(const task of store.state.tasks)if(active.has(task.status)){task.status='interrupted';task.error='앱 실행이 중단되었습니다. 기존 결과는 보존되며 자동 재전송하지 않습니다.';}
   store.save();
   this.listener=e=>{try{this.onEvent(e);}catch(error){if(store.txDepth)throw error;store.event('team_error',{projectId:e.projectId,error:error.message});}};
@@ -63,6 +64,20 @@ export class Team{
    if(spec.workerId){worker=this.workers.get(spec.workerId);if(worker.projectId!==owner.projectId||worker.role==='main'||worker.provider!==spec.provider)throw rejected('같은 프로젝트의 해당 공급자 작업 워커를 선택하세요.');if(!free(worker))throw rejected('선택한 워커가 이미 작업 중입니다.');if(p.readOnlyExplicit&&Boolean(worker.readOnly)!==p.readOnly)throw rejected('선택한 워커의 읽기 전용 설정이 요청과 다릅니다. workerId를 빼면 맞는 워커를 씁니다.');if(!p.readOnlyExplicit)p.readOnly=Boolean(worker.readOnly);if(p.explicit&&!fits(worker,p))throw rejected('선택한 워커의 모델·추론 수준이 요청과 다릅니다. workerId를 빼면 맞는 워커를 씁니다.');}
    else worker=this.store.state.workers.find(w=>w.projectId===owner.projectId&&w.provider===spec.provider&&w.role!=='main'&&free(w)&&fits(w,p));
    if(worker)reserved.add(worker.id);p.worker=worker;
+  }
+  // 워커를 하나라도 만들기 전에 전 항목의 실제 (공급자, 모델, 추론 수준)을 검사해 혼합 배치에서도 원자적으로 422 거절한다.
+  const agyFirstEnabled=typeof this.agyFirst==='function'?Boolean(this.agyFirst()):Boolean(this.agyFirst);
+  if(agyFirstEnabled){
+   for(const p of planned){
+    const targetProvider=p.worker?.provider??p.spec.provider;
+    const desc=this.workers.providers.find(d=>d.id===targetProvider);
+    const piProvider=desc?.provider??providerOf(targetProvider);
+    const actualModel=p.worker?.model??p.model;
+    const actualThinking=p.worker?(p.worker.thinkingLevel||'medium'):p.thinkingLevel;
+    if(agyPaidFallbackBlocked({enabled:true,provider:piProvider,model:actualModel,thinking:actualThinking})){
+     throw rejected(agyFallbackBlockedError({model:actualModel,thinking:actualThinking}));
+    }
+   }
   }
   for(const p of planned)if(!p.worker)p.worker=await this.workers.create({projectId:owner.projectId,provider:p.spec.provider,model:p.model,thinkingLevel:p.thinkingLevel,...(p.readOnly?{readOnly:true}:{}),name:p.spec.provider.toUpperCase()+(meta?' · 의견':p.readOnly?' · 읽기 전용':' · 작업')});
   // 기록하는 모델과 추론 수준은 요청값이 아니라 실제로 일할 워커의 값이다.

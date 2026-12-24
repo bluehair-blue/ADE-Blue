@@ -1,20 +1,38 @@
 using System.Collections;
 using System.Text.Json;
 
-namespace AdeNext;
+namespace AdeBlue;
 
 static class TaskbarUsageTest
 {
     internal static void Run(string root)
     {
-        var temp = Path.Combine(Path.GetTempPath(), "adenext-taskbar-test-" + Guid.NewGuid().ToString("N"));
+        var temp = Path.Combine(Path.GetTempPath(), "adeblue-taskbar-test-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(temp);
         var checks = new List<string>();
         var passed = false;
         try
         {
             void Assert(bool cond, string name) { if (!cond) throw new Exception(name); checks.Add(name); }
-            var palette = JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(Path.Combine(root, "theme.json")))!;
+            var themeEngine = ThemeEngine.Load(root);
+            var darkTbTokens = themeEngine.Resolve(ThemeMode.Dark);
+            var lightTbTokens = themeEngine.Resolve(ThemeMode.Light);
+
+            // 0. 작업 표시줄 토큰 대비 검증 (다크 #1C1C1C / 라이트 #EEEEEE 배경 기준)
+            var darkTaskbarBg = Color.FromArgb(28, 28, 28);
+            var lightTaskbarBg = Color.FromArgb(238, 238, 238);
+            Assert(Oklch.WcagContrast(darkTbTokens.TaskbarFg, darkTaskbarBg) >= 4.5 &&
+                   Oklch.WcagContrast(darkTbTokens.TaskbarSecondary, darkTaskbarBg) >= 4.5 &&
+                   Oklch.WcagContrast(darkTbTokens.TaskbarMuted, darkTaskbarBg) >= 4.5 &&
+                   Oklch.WcagContrast(darkTbTokens.TaskbarProgress, darkTaskbarBg) >= 4.5 &&
+                   Oklch.WcagContrast(darkTbTokens.TaskbarAttention, darkTaskbarBg) >= 4.5,
+                "Dark taskbar tokens meet WCAG AA contrast on dark taskbar (#1C1C1C)");
+            Assert(Oklch.WcagContrast(lightTbTokens.TaskbarFg, lightTaskbarBg) >= 4.5 &&
+                   Oklch.WcagContrast(lightTbTokens.TaskbarSecondary, lightTaskbarBg) >= 4.5 &&
+                   Oklch.WcagContrast(lightTbTokens.TaskbarMuted, lightTaskbarBg) >= 4.5 &&
+                   Oklch.WcagContrast(lightTbTokens.TaskbarProgress, lightTaskbarBg) >= 4.5 &&
+                   Oklch.WcagContrast(lightTbTokens.TaskbarAttention, lightTaskbarBg) >= 4.5,
+                "Light taskbar tokens meet WCAG AA contrast on light taskbar (#EEEEEE)");
 
             // 1. widget.taskbar 설정 읽기 및 검증
             var settingsDir = Path.Combine(temp, "settings");
@@ -46,22 +64,31 @@ static class TaskbarUsageTest
                 Assert(rejected, "Invalid widget.taskbar rejected: " + bad);
             }
 
-            // 2. 라벨/비율/주의 색 규칙
-            Assert(TaskbarLayout.ShortWindowLabel("5시간") == "5h" && TaskbarLayout.ShortWindowLabel("주간") == "주" && TaskbarLayout.ShortWindowLabel("월간한도") == "월간",
-                "ShortWindowLabel maps 5시간->5h, 주간->주, others->2 chars");
+            // 2. 라벨, 비율, 판정의 대표 사례. 전수 검사는 TaskbarInvariantTest의 V1과 V3이다.
+            Assert(UsageState.ShortLabel("5시간") == "5h" && UsageState.ShortLabel("주간") == "주" && UsageState.ShortLabel("월간한도") == "월간" &&
+                   UsageState.ShortLabel("Fable 주간") == "Fable" && UsageState.ShortLabel("Flash 주간") == "Flash",
+                "ShortLabel maps 5시간->5h, 주간->주, model weekly->its own name, others->2 chars");
             Assert(TaskbarLayout.FormatPercent(89.0) == "89%" && TaskbarLayout.FormatPercent(9.5) == "9.5%" && TaskbarLayout.FormatPercent(0) == "0%",
                 "FormatPercent formats integer >=10 and decimal <10");
+            Assert(UsageState.GaugeFill(34, 0, UsageTone.Low) == 0 && UsageState.GaugeFill(34, 1, UsageTone.Low) == 1 && UsageState.GaugeFill(34, 50, UsageTone.Normal) == 17 &&
+                   UsageState.GaugeFill(34, 99, UsageTone.Normal) == 33 && UsageState.GaugeFill(34, 100, UsageTone.Normal) == 34 && UsageState.GaugeFill(34, 80, UsageTone.Reset) == 0,
+                "GaugeFill keeps 1% visible, 99% short of full, and empties a window whose reset has passed");
             var now = DateTimeOffset.Now;
-            var fresh = new UsageReading(1, "claude", "subscription", "ok", now.AddMinutes(-10).ToString("o"), [new("5시간", 11)], "ok", "claude_cli_usage");
-            var stale = fresh with { ObservedAt = now.AddHours(-3).ToString("o") };
-            var login = fresh with { Status = "needs_login", Windows = [] };
-            Assert(!TaskbarLayout.IsWindowAttention(fresh, false, 89, now) &&
-                   TaskbarLayout.IsWindowAttention(fresh, false, 19.9, now) &&
-                   TaskbarLayout.IsWindowAttention(stale, false, 89, now) &&
-                   TaskbarLayout.IsWindowAttention(fresh, true, 89, now) &&
-                   TaskbarLayout.IsProviderWarned(login, false, now) &&
-                   TaskbarLayout.IsProviderWarned(fresh, true, now),
-                "Attention triggers for <20% remaining, stale (>2h), needs_login, and readError=true");
+            UsageTone Tone(UsageWindow window, double hoursAgo = 1.0 / 6, string status = "ok")
+                => UsageState.ToneOf(new(1, "claude", "subscription", status, now.AddHours(-hoursAgo).ToString("o"), [window], "ok", "claude_cli_usage"), window, now);
+            var healthyWin = new UsageWindow("5시간", 11, now.AddHours(4).ToString("o"));
+            Assert(Tone(healthyWin) == UsageTone.Normal && Tone(healthyWin, status: "error") == UsageTone.Normal && Tone(healthyWin, hoursAgo: 3) == UsageTone.Stale,
+                "89% remaining is never a quota warning: fresh stays normal even after one failed check, older than 2h turns neutral");
+            var behindPaceWin = new UsageWindow("Fable 주간", 81, now.AddHours(34).ToString("o")); // 19% 남음 <= 20.2% 시간 남음 -> 경고
+            var aheadPaceWin = new UsageWindow("5시간", 85, now.AddMinutes(20).ToString("o"));     // 15% 남음 > 6.7% 시간 남음 -> 정상
+            var passedResetWin = new UsageWindow("5시간", 90, now.AddMinutes(-2).ToString("o"));   // 초기화 지남 -> 저한도 경고 아님
+            var noResetLowWin = new UsageWindow("주간", 82, null);                                 // resetAt 없음 + 18% 남음 -> 경고
+            Assert(Tone(behindPaceWin) == UsageTone.Low && Tone(behindPaceWin, hoursAgo: 3) == UsageTone.Low && Tone(aheadPaceWin) == UsageTone.Normal &&
+                   Tone(passedResetWin) == UsageTone.Reset && Tone(noResetLowWin) == UsageTone.Low,
+                "Pace-aware verdict warns when behind reset pace (also on old readings), suppresses imminent-reset false alarms, and drops values whose reset has passed");
+            var justReset = now.AddMinutes(-11).ToString("o"); // 관측(10분 전)보다 1분 앞섬 -> 서버가 준 앞 창의 값
+            Assert(Tone(new("5시간", 20, justReset)) == UsageTone.Reset && Tone(new("5시간", 85, justReset)) == UsageTone.Reset,
+                "A window read just after its reset still carries the previous window, so its value is dropped whether it looked healthy or low");
 
             // 3. 구간 겹침 회피 (SpotifyTaskbarWidget 330x35 + 가운데 정렬 아이콘 + 시스템 트레이)
             var tb = new Rectangle(0, 1392, 2560, 48);
@@ -222,7 +249,7 @@ static class TaskbarUsageTest
             UsageRow[] rows = [new("claude", "Claude", "https://claude.ai/settings/usage"), new("agy", "AGY")];
             var readings = new Dictionary<string, UsageReading>
             {
-                ["claude"] = new(1, "claude", "subscription", "ok", now.AddMinutes(-5).ToString("o"), [new("5시간", 11), new("주간", 2)], "5시간 11% · 주간 2%", "claude_cli_usage"),
+                ["claude"] = new(1, "claude", "subscription", "ok", now.AddMinutes(-5).ToString("o"), [new("5시간", 11), new("Fable 주간", 6), new("주간", 2)], "5시간 11% · Fable 주간 6% · 주간 2%", "claude_cli_usage"),
                 ["agy"] = new(1, "agy", "subscription", "ok", now.AddMinutes(-5).ToString("o"), [new("5시간", 18), new("주간", 13)], "5시간 18% · 주간 13%", "agy_cli_usage")
             };
             var emptyErrors = new HashSet<string>();
@@ -232,8 +259,8 @@ static class TaskbarUsageTest
                 foreach (var scale in new[] { 1f, 1.25f, 1.5f, 2f })
                 {
                     using var bar = new TaskbarUsageBar(
-                        root, temp, rows, readings, emptyErrors, new(), null, palette, WidgetSettings.Family(null),
-                        dummyMenu, _ => "", () => { }, () => { },
+                        refresher, rows, readings, emptyErrors, new(), null, themeEngine, () => lightTbTokens, WidgetSettings.Family(null),
+                        dummyMenu, () => { },
                         preview: true, previewScale: scale, previewMode: mode, previewVisibleProviders: 2);
                     bar.CreateControl();
                     using var bmp = bar.RenderSurface(bar.Width, bar.Height, hoverOverride: false);
@@ -242,6 +269,7 @@ static class TaskbarUsageTest
                         var outPath = Path.Combine(root, "qa", $"taskbar-{mode.ToString().ToLowerInvariant()}-100.png");
                         Directory.CreateDirectory(Path.GetDirectoryName(outPath)!);
                         bmp.Save(outPath);
+                        File.WriteAllText(outPath + ".layout.json", JsonSerializer.Serialize(bar.LastLayout.Elements.Select(e => new { part = e.Part.ToString(), e.Provider, e.Text, e.Box.X, e.Box.Y, e.Box.Width, e.Box.Height, ink = e.Ink.ToString() }), Program.Json));
                     }
                     // 투명 배경(코너 alpha=0, 내부 빈 배경 alpha=1 히트 영역)과 실제 그려진 텍스트/막대(alpha>=200) 확인
                     var cornerAlpha = bmp.GetPixel(0, 0).A;
@@ -276,16 +304,20 @@ static class TaskbarUsageTest
                 }
             }
 
-            // 팝업 오프스크린 렌더 검증
-            using (var popup = new TaskbarUsagePopup(rows, readings, emptyErrors, new UsageRefresher(root, temp), () => { }, () => { },
-                palette, WidgetSettings.Family(null), 1f, new Rectangle(338, 1396, 310, 40), work, preview: true))
+            TaskbarInvariantTest.Run(root, temp, themeEngine, Assert);
+
+            // 팝업 오프스크린 렌더 + 실시간 테마 전환 검증
+            using (var popup = new TaskbarUsagePopup(rows, readings, emptyErrors, refresher, () => { },
+                lightTbTokens, WidgetSettings.Family(null), 1f, new Rectangle(338, 1396, 310, 40), work, preview: true))
             {
                 popup.CreateControl();
                 using var bmp = new Bitmap(popup.Width, popup.Height);
                 popup.DrawToBitmap(bmp, popup.ClientRectangle);
                 var outPath = Path.Combine(root, "qa", "taskbar-popup-100.png");
                 bmp.Save(outPath);
-                Assert(popup.Width == 340 && popup.Height > 180, "Taskbar popup renders at expected dimensions");
+                Assert(popup.Width == 340 && popup.Height > 180 && popup.BackColor == lightTbTokens.Canvas, "Taskbar popup renders at expected dimensions in light mode");
+                popup.ApplyTheme(darkTbTokens);
+                Assert(popup.BackColor == darkTbTokens.Canvas && popup.ForeColor == darkTbTokens.TextPrimary, "Taskbar popup ApplyTheme hot-swaps surface and ink cleanly");
             }
 
             Directory.CreateDirectory(Path.Combine(root, "qa"));

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "ADE Next 위젯의 할 일 파일",
+  "title": "ADE Blue 위젯의 할 일 파일",
   "description": "위젯이 settings.json의 widget.todo.source에 적힌 파일에서 읽는 형식. 사람이 읽는 설명은 안내/할 일 형식.md에 있다. 모르는 키는 무시하고, 선택인 키의 null은 적지 않은 것과 같다.",
   "type": "object",
   "properties": {

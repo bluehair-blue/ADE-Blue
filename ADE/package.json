@@ -1,5 +1,5 @@
 {
-  "name": "ade-next",
+  "name": "ade-blue",
   "version": "0.6.0",
   "private": true,
   "type": "module",
@@ -11,15 +11,16 @@
     "test": "node --import ./tests/fixtures/test-settings.mjs --test tests/*.test.mjs",
     "check": "node --check src/server.mjs",
     "desktop:build": "powershell -NoProfile -File scripts/Build-Desktop.ps1",
-    "markdown:assets": "node scripts/Sync-MarkdownAssets.mjs"
+    "markdown:assets": "node scripts/Sync-MarkdownAssets.mjs",
+    "theme:sync": "node scripts/Sync-ThemeTokens.mjs"
   },
   "engines": {
     "node": ">=22.19.0"
   },
   "dependencies": {
-    "@earendil-works/pi-ai": "1.10.0",
-    "@earendil-works/pi-coding-agent": "1.10.0",
-    "@earendil-works/pi-tui": "1.10.0",
+    "@earendil-works/pi-ai": "1.11.0",
+    "@earendil-works/pi-coding-agent": "1.11.0",
+    "@earendil-works/pi-tui": "1.11.0",
     "@highlightjs/cdn-assets": "11.12.0",
     "@modelcontextprotocol/sdk": "1.32.2",
     "@xterm/addon-serialize": "0.14.0",
@@ -38,6 +39,6 @@
   },
   "overrides": {
     "cross-spawn": "^7.1.2",
-    "minimatch": "^11.0.11"
+    "minimatch": "^11.0.13"
   }
 }

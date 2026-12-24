@@ -6,7 +6,7 @@ param([string]$Source, [switch]$Keep)
 $ErrorActionPreference = 'Stop'
 $widgetRoot = if ($Source) { [IO.Path]::GetFullPath($Source) } else { [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..')) }
 # 임시 폴더(%TEMP%) 안에 두면 명령 차단 검사기가 그 안의 삭제를 통과시켜 검사기 검사가 틀어진다. 지인도 임시 폴더에 설치하지 않는다.
-$work = Join-Path $env:LOCALAPPDATA ('adenext-empty-check\' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+$work = Join-Path $env:LOCALAPPDATA ('adeblue-empty-check\' + [guid]::NewGuid().ToString('N').Substring(0, 8))
 $logs = Join-Path $work 'logs'
 $repo = Join-Path $work 'repo'
 $ade = Join-Path $repo 'ADE'
@@ -78,10 +78,10 @@ try {
     $install = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $repo 'Install.ps1'), '-NoStartup', '-NoStart', '-SkipBrowser')
     Invoke-Step '설치' {
         Invoke-Logged 'install' 'powershell.exe' ($install + '-Build') $repo
-        foreach ($path in @('settings\settings.json', 'settings\.env', 'data', 'ADE\node_modules', 'ADE\native\desktop\bin\Release\net10.0-windows\AdeDesktop.exe', 'app\AdeNext.exe')) {
+        foreach ($path in @('settings\settings.json', 'settings\.env', 'data', 'ADE\node_modules', 'ADE\native\desktop\bin\Release\net10.0-windows\AdeDesktop.exe', 'app\AdeBlue.exe', 'app\runner\AdeBlueRun.exe')) {
             if (!(Test-Path -LiteralPath (Join-Path $repo $path))) { throw "설치 뒤에 $path가 없습니다." }
         }
-        $read = (& (Join-Path $repo 'app\AdeNext.exe') --print-settings | Out-String) | ConvertFrom-Json
+        $read = (& (Join-Path $repo 'app\AdeBlue.exe') --print-settings | Out-String) | ConvertFrom-Json
         if ($read.ade.source -ne 'settings' -or $read.ade.appRoot -ne $ade -or $read.runtimeDir -ne (Join-Path $repo 'runtime')) { throw "위젯이 설정에서 ADE 위치를 얻지 못했습니다: $($read | ConvertTo-Json -Compress)" }
     }
     # 다시 돌리면 이미 된 일을 건너뛰고 고친 설정을 덮지 않는다.

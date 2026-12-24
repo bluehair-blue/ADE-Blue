@@ -5,6 +5,8 @@ import {gfm} from './vendor/turndown-gfm.js';
 import {patchHTML} from './ui-interaction.js';
 import {setIcon} from './monitor-icons.js';
 import {isShellLanguage,commandBlockKey} from './command-blocks.js';
+import {copyTextVerified} from './ui-clipboard.js';
+export {copyTextVerified};
 import highlight from './vendor/highlight.js';
 import powershell from './vendor/highlight-powershell.js';
 highlight.registerLanguage('powershell',powershell);
@@ -17,9 +19,32 @@ const parser=new Marked({gfm:true,breaks:false,renderer:{
 }});
 // Agent prose often attaches a Korean particle directly after punctuation in bold.
 // CommonMark rejects that closing delimiter; recognize it without altering source copy.
+// 정규식으로 쓰면 이스케이프와 코드 스팬이 여러 갈래로 읽혀 역추적이 지수로 늘고 화면이 멈춘다. 한 줄 안에서 앞으로만 훑는다.
+function koreanStrongEnd(source){
+ if(!source.startsWith('**'))return -1;
+ for(let i=2;i<source.length&&source[i]!=='\n';){
+  const c=source[i];
+  if(c==='\\'){if(i+1<source.length&&source[i+1]!=='\n'){i+=2;continue;}return -1;}
+  if(c==='`'){
+   let size=0;while(source[i]==='`'){size++;i++;}
+   let closed=false;
+   while(!closed&&i<source.length&&source[i]!=='\n'){
+    if(source[i]!=='`'){i++;continue;}
+    let run=0;while(source[i]==='`'){run++;i++;}
+    closed=run===size;
+   }
+   if(!closed)return -1;
+   continue;
+  }
+  if(c==='*'&&source[i+1]==='*')return /[가-힣]/.test(source[i+2]??'')?i:-1;
+  i++;
+ }
+ return -1;
+}
 parser.use({extensions:[{name:'koreanStrong',level:'inline',start:source=>source.indexOf('**'),tokenizer(source){
- const match=/^\*\*((?:`+[^`]*`+|\\.|[^\n*`]|\*(?!\*))+?)\*\*(?=[가-힣])/u.exec(source);
- if(match&&/^\S[\s\S]*\S$/.test(match[1]))return{type:'koreanStrong',raw:match[0],tokens:this.lexer.inlineTokens(match[1])};
+ const end=koreanStrongEnd(source);if(end<=2)return;
+ const inner=source.slice(2,end);
+ if(/^\S[\s\S]*\S$/.test(inner))return{type:'koreanStrong',raw:source.slice(0,end+2),tokens:this.lexer.inlineTokens(inner)};
 },renderer(token){return `<strong>${this.parser.parseInline(token.tokens)}</strong>`;}}]});
 const converter=new TurndownService({headingStyle:'atx',codeBlockStyle:'fenced',bulletListMarker:'-',emDelimiter:'*'});converter.use(gfm);
 converter.addRule('escapedTableCell',{filter:['th','td'],replacement:(content,node)=>
@@ -35,6 +60,21 @@ const sources=new WeakMap();
 // 로컬 파일을 가리키는 주소: file: 주소, 드라이브 문자로 시작하는 경로, 스킴이 없는 경로(README.md:10처럼 쌍점 뒤가 줄 번호뿐인 것 포함).
 // 문서 안 위치(#…)와 호스트로 시작하는 주소(//…)는 아니다. 서버의 localFileReference(src/pi-file-links.mjs)와 같은 기준이다.
 const isFileLink=href=>!/^(?:#|\/\/|\\\\)/.test(href)&&(/^file:/i.test(href)||/^[a-z]:[\\/]/i.test(href)||!/^[a-z][\w+.-]*:(?!\d+(?::\d+)?$)/i.test(href));
+const previewableFileExt=/\.(?:html?|png|jpe?g|gif|webp|svg|avif|pdf|mp4|webm|mp3|wav|txt|md|json|jsonl|csv|log|ya?ml|toml|ini|xml|js|mjs|cjs|ts|mts|cts|tsx|jsx|css|scss|vue|svelte|py|ps1|psm1|sh|bat|cmd|sql|rs|go|java|kt|cs|c|h|cpp|hpp|rb|php|lua|swift|diff|patch)$/i;
+const knownExtensionlessFile=/^(?:readme|license|copying|changelog|dockerfile|makefile|procfile|gemfile|rakefile)$/i;
+function classifyFileLink(href){
+ const clean=String(href||'').replace(/#.*$/,'').replace(/:(\d+)(?::\d+)?$/,'');
+ if(/[\\/]$/.test(clean))return 'folder';
+ const base=clean.split(/[\\/]/).pop()||'';
+ if(!base)return 'folder';
+ if(previewableFileExt.test(base))return 'preview';
+ if(!base.includes('.')&&!knownExtensionlessFile.test(base))return 'folder';
+ return 'explorer';
+}
+const linkCueSvg={
+ folder:'<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2 4.5a1 1 0 0 1 1-1h3l1.3 1.5H13a1 1 0 0 1 1 1v5.5a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1z"/></svg>',
+ explorer:'<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 3H13v3.5M13 3 7.5 8.5M6.5 4H3.5a1 1 0 0 0-1 1v7.5a1 1 0 0 0 1 1H11a1 1 0 0 0 1-1V9.5"/></svg>',
+};
 // interactive:false는 누를 것이 없는 서식이다. 그 자체가 버튼인 곳(관제 화면의 세션 창) 안에 그릴 때 쓴다:
 // 링크는 주소 없이 글만 남고, 코드 블록에 복사 버튼이 없고, 표 영역이 키보드 초점을 받지 않는다.
 // 파일 링크는 주소를 data-file-link에 둔다. 브라우저는 file: 주소를 열지 않으므로 화면이 그 값을 서버에 넘겨 미리보기로 연다.
@@ -49,7 +89,15 @@ export function markdownHTML(source,{baseURL=location.href,interactive=true}={})
  for(const a of fragment.querySelectorAll('a')){
   const href=(a.getAttribute('href')||'').trim();a.removeAttribute('href');
   if(!interactive)continue;
-  if(href&&isFileLink(href)){a.dataset.fileLink=href;a.setAttribute('role','link');a.tabIndex=0;continue;}
+  if(href&&isFileLink(href)){
+   const kind=classifyFileLink(href);
+   a.dataset.fileLink=href;a.dataset.linkKind=kind;a.setAttribute('role','link');a.tabIndex=0;
+   a.title=kind==='preview'?'미리보기로 열기 · 우클릭: 파일 메뉴':kind==='folder'?'폴더 열기 · 우클릭: 파일 메뉴':'탐색기에서 위치 열기 · 우클릭: 파일 메뉴';
+   if(kind==='folder'||kind==='explorer'){
+    const cue=document.createElement('span');cue.className='file-link-cue';cue.dataset.copySkip='';cue.setAttribute('aria-hidden','true');cue.innerHTML=linkCueSvg[kind];a.append(cue);
+   }
+   continue;
+  }
   // 열 수 없는 링크(문서 안 위치, 그 밖의 스킴)는 글만 남긴다.
   try{if(!/^(?:https?:|mailto:|\/\/)/i.test(href))throw 0;const url=new URL(href,baseURL);if(!['http:','https:','mailto:'].includes(url.protocol))throw 0;a.href=url.href;a.target='_blank';a.rel='noopener noreferrer';}catch{a.replaceWith(...a.childNodes);}
  }
@@ -84,101 +132,6 @@ export function setMarkdown(element,source,{copySource=source,baseURL=location.h
  }
  element.classList.add('markdown-body');patchHTML(element,markdownHTML(source,{baseURL,interactive}));sources.set(element,{source,copySource,baseURL,interactive});
 }
-const copyResetTimers=new WeakMap();
-const normalizeLines=value=>String(value??'').replace(/\r\n?/g,'\n');
-
-function sanitizeCopyErrorCode(error){
- const name=String(error?.name||'');
- return /^[A-Za-z][A-Za-z0-9_]{0,39}$/.test(name)?name:'CLIPBOARD_ERROR';
-}
-
-function copyErrorGuide(code){
- if(code==='NotAllowedError')return '브라우저 클립보드 쓰기 권한이 거부되었거나 창에 포커스가 없습니다. 내용을 선택해 Ctrl+C로 복사하세요.';
- if(code==='SecurityError')return '보안 컨텍스트 제한으로 클립보드에 접근할 수 없습니다. 내용을 선택해 Ctrl+C로 복사하세요.';
- if(code==='CLIPBOARD_MISMATCH')return '클립보드에 저장된 값이 원본과 다릅니다. 내용을 선택해 Ctrl+C로 복사하세요.';
- if(code==='CLIPBOARD_UNAVAILABLE')return '이 환경에서 클립보드 API를 사용할 수 없습니다. 내용을 선택해 Ctrl+C로 복사하세요.';
- return '클립보드에 복사하지 못했습니다. 내용을 선택해 Ctrl+C로 복사하세요.';
-}
-
-function markCopyButtonFeedback(button,ok,code){
- if(!button)return;
- const prev=copyResetTimers.get(button);
- if(prev)clearTimeout(prev);
- if(!button.dataset.copyDefaultTitle)button.dataset.copyDefaultTitle=button.title||button.getAttribute('aria-label')||'복사';
- button.dataset.copyState=ok?'ok':'err';
- button.title=ok?'복사되었습니다':`복사 실패 (${code})`;
- const timer=setTimeout(()=>{
-  delete button.dataset.copyState;
-  if(button.dataset.copyDefaultTitle)button.title=button.dataset.copyDefaultTitle;
-  copyResetTimers.delete(button);
- },ok?1800:2600);
- copyResetTimers.set(button,timer);
-}
-
-function fallbackExecCopy(raw){
- const prevFocus=document.activeElement;
- try{
-  const ta=document.createElement('textarea');
-  ta.value=raw;
-  ta.setAttribute('readonly','');
-  ta.style.position='fixed';
-  ta.style.opacity='0';
-  ta.style.pointerEvents='none';
-  document.body.append(ta);
-  ta.select();
-  const ok=typeof document.execCommand==='function'&&document.execCommand('copy');
-  ta.remove();
-  if(prevFocus&&typeof prevFocus.focus==='function'&&prevFocus.isConnected)prevFocus.focus({preventScroll:true});
-  return Boolean(ok);
- }catch{
-  if(prevFocus&&typeof prevFocus.focus==='function'&&prevFocus.isConnected)prevFocus.focus({preventScroll:true});
-  return false;
- }
-}
-
-/** 클립보드 쓰기 결과를 검증하고(읽기 권한이 허용된 경우 일치까지 확인) ade:copy 이벤트를 발행한다. */
-export async function copyTextVerified(text,{label='내용',okMessage='',source='text',button=null,shellCommand=false,commandKey=null}={}){
- const raw=String(text??'');
- let result;
- if(navigator.clipboard&&typeof navigator.clipboard.writeText==='function'){
-  try{
-   await navigator.clipboard.writeText(raw);
-   let verified='write';
-   if(typeof navigator.clipboard.readText==='function'){
-    let canRead=false;
-    try{
-     const perm=await navigator.permissions?.query({name:'clipboard-read'});
-     canRead=perm?.state==='granted';
-    }catch{canRead=false;}
-    if(canRead){
-     try{
-      const actual=await navigator.clipboard.readText();
-      if(normalizeLines(actual)!==normalizeLines(raw)){
-       result={ok:false,code:'CLIPBOARD_MISMATCH',message:copyErrorGuide('CLIPBOARD_MISMATCH')};
-      }else{
-       verified='read';
-      }
-     }catch{
-      verified='write';
-     }
-    }
-   }
-   if(!result)result={ok:true,verified};
-  }catch(error){
-   const code=sanitizeCopyErrorCode(error);
-   result={ok:false,code,message:copyErrorGuide(code)};
-  }
- }else if(fallbackExecCopy(raw)){
-  result={ok:true,verified:'exec'};
- }else{
-  result={ok:false,code:'CLIPBOARD_UNAVAILABLE',message:copyErrorGuide('CLIPBOARD_UNAVAILABLE')};
- }
- markCopyButtonFeedback(button,result.ok,result.code);
- const detail={...result,label,okMessage,source,button,shellCommand:Boolean(shellCommand),commandKey:commandKey||null};
- document.dispatchEvent(new CustomEvent('ade:copy',{detail}));
- return detail;
-}
-
 export function addMarkdownCopy(host,readSource,label='마크다운 원문 복사'){
  host.removeAttribute('role');
  let button=host.querySelector(':scope > [data-markdown-copy]');

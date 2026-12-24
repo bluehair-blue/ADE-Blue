@@ -32,7 +32,12 @@ const isImage = block => block?.type === 'image' && typeof block.data === 'strin
 const encodedLength = bytes => Math.ceil(bytes / 3) * 4;
 const sizeLabel = bytes => bytes >= 1_048_576 ? (bytes / 1_048_576).toFixed(1) + 'MB' : Math.max(1, Math.round(bytes / 1024)) + 'KB';
 const decodeText = bytes => { try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { return Buffer.from(bytes).toString('latin1'); } };
-const resolvePath = (cwd, given) => path.resolve(cwd, String(given).replace(/^@/, '').replace(/^~(?=[\\/])/, os.homedir()));
+// Pi의 read는 앞의 @를 이름의 일부로 본다. 적힌 그대로의 파일이 없을 때만 @를 뗀다.
+function resolvePath(cwd, given) {
+  const place = name => path.resolve(cwd, name.replace(/^~(?=[\\/])/, os.homedir()));
+  const name = String(given), written = place(name);
+  return name.startsWith('@') && !fs.existsSync(written) ? place(name.slice(1)) : written;
+}
 
 function targetScale(width, height, { maxSide, minShortSide, maxLongSide }) {
   const long = Math.max(width, height), short = Math.min(width, height);

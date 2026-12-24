@@ -47,7 +47,7 @@ test('POST /api/pi/resume launches a new tab surface, focuses occupied sessions,
  const runtime=path.join(root,'runtime');
  fs.mkdirSync(path.join(root,'projects','alpha'),{recursive:true});
  fs.mkdirSync(path.join(root,'projects','beta'),{recursive:true});
- const launches=[];let failNextLaunch=false;
+ const launches=[];let failNextLaunch=false,focusResult;
  const app=await createApp({
   projects:fixtureProjects(root),runtime,port:0,
   surfaceOptions:{
@@ -55,6 +55,7 @@ test('POST /api/pi/resume launches a new tab surface, focuses occupied sessions,
    launch:async call=>{
     launches.push(call);
     if(failNextLaunch)throw Error('wt failed');
+    if(call.action==='focus')return focusResult;
    },
   },
  });
@@ -118,6 +119,15 @@ test('POST /api/pi/resume launches a new tab surface, focuses occupied sessions,
  assert.equal(resFocus.body.action,'focused');
  assert.equal(launches.length,beforeLaunchCount+1);
  assert.equal(launches.at(-1).action,'focus');
+ assert.match(resFocus.body.message,/앞으로 가져왔습니다/);
+ // Windows가 전환을 거부한 창을 가져왔다고 말하지 않는다.
+ focusResult={focused:false};
+ const resBehind=await postJson(app.url+'/api/pi/resume',{conversationKey:older.key});
+ assert.deepEqual([resBehind.status,resBehind.body.action,resBehind.body.surface.focused],[200,'focused',false]);
+ assert.match(resBehind.body.message,/작업 표시줄에서 깜빡이는 창을 누르세요/);assert.doesNotMatch(resBehind.body.message,/가져왔습니다/);
+ focusResult={focused:true};
+ const resFront=await postJson(app.url+'/api/pi/resume',{conversationKey:older.key});
+ assert.deepEqual([resFront.body.surface.focused,resFront.body.message],[true,'이미 열려 있는 Pi 콘솔 창을 앞으로 가져왔습니다.']);
 
  // 6) /new 대기(awaitingInstruction:true)로 session_ready가 오면 점유가 풀린다.
  app.externalBridge.ingest(conn.connectionId,{event:{type:'session_ready',awaitingInstruction:true,sourceEventId:'ev-await',sourceEventSeq:1}});
@@ -355,7 +365,7 @@ test('summarizeSessionFile produces concise previews, omits middle of long sessi
 test('PiResumeSelector navigates projects -> sessions -> short log preview -> resume with search and guards',async()=>{
  const selected=[],opened=[],cancelled=[];
  const projects=[
-  {id:'p1',name:'ADE-next',path:'/p/ade',sessionCount:2,lastUpdatedAt:Date.now()-60000,sessions:[
+  {id:'p1',name:'ADE-Blue',path:'/p/ade',sessionCount:2,lastUpdatedAt:Date.now()-60000,sessions:[
    {key:'1'.repeat(64),file:'/p/ade/cur.jsonl',title:'현재 대화',updatedAt:Date.now()-60000,messageCount:4,active:true},
    {key:'2'.repeat(64),file:'/p/ade/other.jsonl',title:'다른 창 대화',updatedAt:Date.now()-120000,messageCount:6,active:true},
   ]},
@@ -376,7 +386,7 @@ test('PiResumeSelector navigates projects -> sessions -> short log preview -> re
  await new Promise(resolve=>setTimeout(resolve,10));
  assert.equal(selector.view,'projects');
  assert.equal(selector.projectIndex,0);
- assert.match(selector.render(100).join('\n'),/ADE-next/);
+ assert.match(selector.render(100).join('\n'),/ADE-Blue/);
 
  // 빈 프로젝트 선택 시 경고만 띄우고 목록 유지
  selector.projectIndex=2;
@@ -410,7 +420,7 @@ test('PiResumeSelector navigates projects -> sessions -> short log preview -> re
  selector.handleInput('\x1b');
  assert.equal(selector.view,'projects');
 
- // ADE-next 진입 → 다른 창 사용 중인 세션은 Enter 시 경고 후 유지
+ // ADE-Blue 진입 → 다른 창 사용 중인 세션은 Enter 시 경고 후 유지
  selector.projectIndex=0;
  selector.handleInput('\r');
  selector.handleInput('\x1b[B'); // down -> other.jsonl (active)
@@ -478,6 +488,18 @@ test('monitor.html shows project & session resume buttons and posts to /api/pi/r
  await page.locator('#preview').waitFor({state:'visible'});
  assert.equal(await page.locator('#session-resume').isVisible(),false);
  assert.equal(await page.locator('#project-resume').isVisible(),true);
+
+ // fresh=1로 열면 데스크톱에서 무관한 기존 스레드를 자동 선택하지 않고, 사용자가 스레드를 선택하면 fresh 파라미터를 제거한다
+ await page.goto(`${app.url}/monitor.html?project=${encodeURIComponent(project.id)}&fresh=1`);
+ await page.locator('.session-row').first().waitFor({state:'visible'});
+ assert.equal((await page.locator('#session-reader').getAttribute('data-loaded-key')) || '','','fresh=1 must not auto-load an unrelated thread');
+ assert.match(await page.locator('#reader-title').textContent(),/지시를 선택하면/);
+ assert.equal(await page.locator('#session-resume').isVisible(),false);
+ await page.locator('.session-row').first().click();
+ await page.locator('.thread-item').first().waitFor({state:'visible'});
+ await page.locator('.thread-item').first().click();
+ await page.locator('#session-resume').waitFor({state:'visible'});
+ assert.equal(new URL(page.url()).searchParams.has('fresh'),false,'manual thread selection clears fresh=1 from URL');
  assert.deepEqual(errors,[]);
 });
 
@@ -492,7 +514,7 @@ test('POST /api/pi/resume resolves native_session_id, supports onMissing=fresh, 
   projects:fixtureProjects(root),runtime,port:0,
   surfaceOptions:{
    isAlive:async r=>alivePids.has(r.pid)&&r.startedAt==='alive-ts',
-   launch:async call=>{launches.push(call);},
+   launch:async call=>{launches.push(call);return call.action==='focus'?{focused:false}:undefined;},
   },
  });
  t.after(async()=>{await app.close();fs.rmSync(root,{recursive:true,force:true});});
@@ -525,6 +547,7 @@ test('POST /api/pi/resume resolves native_session_id, supports onMissing=fresh, 
  assert.equal(resFocusStarting.status,200);
  assert.equal(resFocusStarting.body.action,'focused');
  assert.equal(resFocusStarting.body.conversationKey,alphaSess.key);
+ assert.match(resFocusStarting.body.message,/작업 표시줄에서 깜빡이는 창을 누르세요/);
  assert.equal(launches.at(-1).action,'focus');
 
  // 2) 비-Pi 세션(Claude 등) threadId + onMissing:'fresh' → 기존 최신 Pi 대화가 아니라 새 세션으로 실행
@@ -545,6 +568,7 @@ test('POST /api/pi/resume resolves native_session_id, supports onMissing=fresh, 
  assert.equal(resFocusFresh.status,200);
  assert.equal(resFocusFresh.body.action,'focused');
  assert.equal(resFocusFresh.body.freshSession,true);
+ assert.match(resFocusFresh.body.message,/새 Pi 콘솔 창을 앞으로 가져오지 못했습니다.*작업 표시줄에서 깜빡이는 창을 누르세요/);
  assert.equal(launches.at(-1).action,'focus');
 
  // 3b) 해당 새 콘솔에 실제 대화 파일이 생기면 다음 새 세션 요청은 새 탭을 연다
@@ -760,4 +784,65 @@ test('POST /api/pi/resume resolves bare ADE task UUID to its parent Pi conversat
  assert.equal(res2.body.freshSession,false);
  assert.equal(res2.body.conversationKey,parent2.key);
  assert.ok(launches[1].args.includes(parent2.key));
+});
+
+test('POST /api/pi/resume recovers mistyped Pi UUID and unambiguous prefix within requested project without cross-project leaks',async t=>{
+ const root=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'ade-resume-typo-')));
+ const runtime=path.join(root,'runtime');
+ fs.mkdirSync(path.join(root,'projects','alpha'),{recursive:true});
+ fs.mkdirSync(path.join(root,'projects','beta'),{recursive:true});
+ const launches=[];
+ const app=await createApp({
+  projects:fixtureProjects(root),runtime,port:0,
+  surfaceOptions:{isAlive:async()=>false,launch:async call=>{launches.push(call);}},
+ });
+ t.after(async()=>{await app.close();fs.rmSync(root,{recursive:true,force:true});});
+
+ const [alpha,beta]=app.library.list();
+ const mainAlpha=await app.team.main(alpha.id,'gpt');
+ const mainBeta=await app.team.main(beta.id,'gpt');
+ const targetId='01a2777f-7c4d-7499-abe4-df083348f6a2';
+ const target=writePiSession(runtime,mainAlpha.id,alpha.path,targetId,{title:'알파 대상 세션'});
+ writePiSession(runtime,mainBeta.id,beta.path,'01a28888-aaaa-7111-8111-111111111111',{title:'베타 세션'});
+
+ // 1) 전치 오타(7499↔4799) → 같은 프로젝트의 실제 Pi 세션으로 복구
+ const resTypo=await postJson(app.url+'/api/pi/resume',{projectId:alpha.id,threadId:'01a2777f-7c4d-4799-abe4-df083348f6a2',onMissing:'fresh'});
+ assert.equal(resTypo.status,200);
+ assert.equal(resTypo.body.freshSession,false);
+ assert.equal(resTypo.body.conversationKey,target.key);
+ assert.ok(launches.at(-1).args.includes(target.key));
+
+ // 2) 다른 프로젝트(beta)에 알파의 오타 ID를 넘기면 타 프로젝트 후보를 고르지 않고 베타 새 세션으로 폴백
+ const resCross=await postJson(app.url+'/api/pi/resume',{projectId:beta.id,threadId:'01a2777f-7c4d-4799-abe4-df083348f6a2',onMissing:'fresh'});
+ assert.equal(resCross.status,200);
+ assert.equal(resCross.body.projectId,beta.id);
+ assert.equal(resCross.body.freshSession,true);
+ assert.equal(resCross.body.conversationKey,null);
+
+ // 3) 8자 접두사 유일 일치 → 원래 세션으로 복구
+ const uniqueAlphaId='01a29991-1234-7567-89ab-cdef01234567';
+ const uniqueAlpha=writePiSession(runtime,mainAlpha.id,alpha.path,uniqueAlphaId,{title:'접두사 유일'});
+ const resPrefix=await postJson(app.url+'/api/pi/resume',{projectId:alpha.id,threadId:'01a29991',onMissing:'fresh'});
+ assert.equal(resPrefix.status,200);
+ assert.equal(resPrefix.body.freshSession,false);
+ assert.equal(resPrefix.body.conversationKey,uniqueAlpha.key);
+
+ // 4) 같은 프로젝트 안에서 접두사가 모호하면 409가 아니라 새 세션으로 안전 폴백
+ writePiSession(runtime,mainAlpha.id,alpha.path,'01a2aaaa-1111-7111-8111-000000000001',{title:'모호1'});
+ writePiSession(runtime,mainAlpha.id,alpha.path,'01a2aaaa-2222-7222-8222-000000000002',{title:'모호2'});
+ const resAmbSame=await postJson(app.url+'/api/pi/resume',{projectId:alpha.id,threadId:'01a2aaaa',onMissing:'fresh'});
+ assert.equal(resAmbSame.status,200);
+ assert.equal(resAmbSame.body.freshSession,true);
+ assert.equal(resAmbSame.body.conversationKey,null);
+
+ // 5) projectId 생략 시: 복수 프로젝트에 걸친 접두사 모호성은 409 거절, 전역 유일 오타는 원래 대화로 복구
+ writePiSession(runtime,mainAlpha.id,alpha.path,'01a2bbbb-1111-7111-8111-000000000001',{title:'크로스 알파'});
+ writePiSession(runtime,mainBeta.id,beta.path,'01a2bbbb-2222-7222-8222-000000000002',{title:'크로스 베타'});
+ const resAmbCross=await postJson(app.url+'/api/pi/resume',{threadId:'01a2bbbb'});
+ assert.equal(resAmbCross.status,409);
+ const globalTarget=writePiSession(runtime,mainAlpha.id,alpha.path,'01a2cccc-7c4d-7499-abe4-df083348f6a2',{title:'전역 유일 오타 대상'});
+ const resGlobalTypo=await postJson(app.url+'/api/pi/resume',{threadId:'01a2cccc-7c4d-4799-abe4-df083348f6a2'});
+ assert.equal(resGlobalTypo.status,200);
+ assert.equal(resGlobalTypo.body.projectId,alpha.id);
+ assert.equal(resGlobalTypo.body.conversationKey,globalTarget.key);
 });

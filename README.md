@@ -1,4 +1,4 @@
-# ADE Next
+# ADE Blue
 
 Windows 바탕화면 오른쪽에 고정되는 작은 위젯과, 프로젝트마다 여러 AI 모델에게 작업을 맡기고 진행 상황을 한눈에 보는 ADE를 하나로 묶은 도구입니다. 위젯의 **작업 시작**을 누르면 지시를 내리는 Pi 콘솔과 진행을 보는 관제 창이 함께 열립니다. 모델은 각자 본인 계정(구독 로그인, API 키, 클라우드, 로컬 모델)으로 연결해 사용합니다.
 ## 준비물
@@ -12,20 +12,20 @@ Windows 바탕화면 오른쪽에 고정되는 작은 위젯과, 프로젝트마
 | Git | `winget install Git.Git` |
 | Windows Terminal | `winget install Microsoft.WindowsTerminal` |
 | .NET 10 SDK | 첫 설치에서 화면 조작 도우미(`AdeDesktop.exe`)를 빌드합니다. Desktop Runtime 10도 함께 설치됩니다. `winget install Microsoft.DotNet.SDK.10` |
-| GitHub CLI와 로그인 | 비공개 저장소 복제와 위젯 Release 내려받기에 사용합니다. `winget install GitHub.cli` 후 `gh auth login` |
+| GitHub CLI와 로그인 | 저장소 복제와 위젯 Release 내려받기에 사용합니다. `winget install GitHub.cli` 후 `gh auth login` |
 | WebView2 런타임 | 보통 기본 설치되어 있습니다. 없으면 `winget install Microsoft.EdgeWebView2Runtime` |
 | PowerShell 7.5 이상 | Claude·AGY 사용량 막대를 켤 때만 필요합니다. `winget install Microsoft.PowerShell` |
 
 ## 설치
 
-1. 저장소를 복제하고 해당 폴더로 이동합니다. 비공개 저장소이므로 초대를 받은 GitHub 계정으로 `gh auth login`을 먼저 완료해 두세요. 나중에 옮기지 않을 폴더에 받는 것이 좋습니다(경로를 옮기면 자동 시작 예약 작업을 다시 등록해야 합니다).
+1. 저장소를 복제하고 해당 폴더로 이동합니다. 공개 저장소이며 위젯 Release 내려받기에 `gh` CLI를 사용하므로 `gh auth login`을 먼저 완료해 두세요. 나중에 옮기지 않을 폴더에 받는 것이 좋습니다(경로를 옮기면 자동 시작 예약 작업을 다시 등록해야 합니다).
 
    ```powershell
-   gh repo clone <소유자>/ADE-next
+   gh repo clone <소유자>/ADE-Blue
    ```
 
    ```powershell
-   cd ADE-next
+   cd ADE-Blue
    ```
 
 2. 설치 스크립트를 실행합니다. 다시 실행해도 이미 완료된 단계는 건너뛰며, 기존 설정과 데이터는 덮어쓰지 않습니다.
@@ -38,8 +38,8 @@ Windows 바탕화면 오른쪽에 고정되는 작은 위젯과, 프로젝트마
    - 준비물 확인
    - `settings/`가 없으면 `settings.example/`의 `settings.json`, `mcp-config.toml`, `.env.example`(→ `.env`) 복사
    - `ADE`에서 `npm ci` 실행 및 화면 조작 도우미 빌드(Playwright 브라우저는 설치 여부를 물은 뒤 진행)
-   - 위젯 실행 파일(`app/AdeNext.exe`)이 없으면 Release에서 `AdeNext-widget.zip` 내려받기
-   - 로그인 자동 시작(Windows 예약 작업 `ADE Next Widget`) 등록 후 위젯 실행
+   - 위젯 실행 파일(`app/AdeBlue.exe`)이 없으면 Release에서 `AdeBlue-widget.zip` 내려받기
+   - 로그인 자동 시작(Windows 예약 작업 `ADE Blue Widget`) 등록 후 위젯 실행
 
    주요 옵션:
    - `-Build`: Release에서 내려받지 않고 .NET 10 SDK로 위젯을 직접 빌드합니다.
@@ -67,19 +67,20 @@ Windows 바탕화면 오른쪽에 고정되는 작은 위젯과, 프로젝트마
 
 ## 위젯
 
-위젯은 지정한 모니터(`widget.monitor`, 기본값은 주 모니터) 작업 영역의 오른쪽 위에 고정되며, 모니터 배율에 맞춰 크기가 조절됩니다(100% 기준 폭 432px). 초기 상태에서는 제목 "ADE Next"와 **작업 시작** 버튼만 표시됩니다.
+위젯은 지정한 모니터(`widget.monitor`, 기본값은 주 모니터) 작업 영역의 오른쪽 위에 고정되며, 모니터 배율에 맞춰 크기가 조절됩니다(100% 기준 폭 432px). 초기 상태에서는 제목 "ADE Blue"와 **작업 시작** 버튼만 표시됩니다.
 
 - **오늘의 할 일:** `widget.todo.source`에 JSON 파일 경로를 지정하면 '내가 할 일'과 '에이전트가 이어갈 일'을 표시하고, 파일이 바뀔 때마다 자동으로 다시 그립니다. 위젯은 파일을 읽기만 하므로 직접 편집하거나 다른 도구로 갱신할 수 있습니다.
-- **사용량:** `widget.usage`에 등록한 항목마다 `data/usage-<id>.json`을 읽어 남은 한도를 막대로 표시합니다. Claude Code 구독 사용량은 [Refresh-ClaudeUsage.ps1](Refresh-ClaudeUsage.ps1), AGY 구독 사용량은 [Refresh-AgyUsage.ps1](Refresh-AgyUsage.ps1)로 조회할 수 있습니다.
+- **사용량:** `widget.usage`에 등록한 항목마다 `data/usage-<id>.json`을 읽어 남은 한도를 막대로 표시합니다. Claude Code 구독 사용량은 [Refresh-ClaudeUsage.ps1](Refresh-ClaudeUsage.ps1), AGY 구독 사용량은 [Refresh-AgyUsage.ps1](Refresh-AgyUsage.ps1)로 조회할 수 있습니다. 읽은 지 2시간이 넘었거나 한도의 초기화 시각이 지난 값은 위젯이 이 스크립트를 스스로 돌려 새로 읽습니다(모델 호출 없음).
+- **작업 표시줄 막대:** 사용량을 등록하면 작업 표시줄에도 막대가 나타납니다. 마우스를 올려 두면 사용량 상세가 열리고, 벗어나면 닫힙니다. 상세 안을 누르면 고정되어 `Esc`를 누르거나 다른 앱을 누를 때까지 남습니다. 막대를 왼쪽 클릭하면 바탕화면의 위젯이 맨 위로 올라오고, 위·아래 화살표로 할 일을 골라 `Enter`로 열 수 있습니다. 다른 앱을 누르거나 막대를 다시 클릭하거나 `Esc`를 누르면 제자리로 돌아갑니다. 할 일 출처를 설정하지 않았으면 클릭이 사용량 상세를 고정해서 엽니다.
 - 두 파일의 형식, 예시, Claude·AGY 사용량 설정 방법은 [할 일 형식](안내/할%20일%20형식.md)을 참고하세요.
-- 위젯이나 알림 영역 아이콘을 오른쪽 클릭하면 관제 열기, 최근 세션, 작업 시작, 할 일 갱신 일시정지(할 일 출처가 설정된 경우), 보이기·숨기기, 폴더 열기, 종료 메뉴가 열립니다. `Ctrl+Shift+M`으로 관제 화면을 바로 열 수 있습니다.
+- 위젯이나 알림 영역 아이콘을 오른쪽 클릭하면 관제 열기, 최근 세션, 작업 시작, 할 일 갱신 일시정지(할 일 출처가 설정된 경우), 보이기·숨기기, 사용량 상세·새로고침(막대가 있을 때), 폴더 열기, 종료 메뉴가 열립니다. `Ctrl+Shift+M`으로 관제 화면을 바로 열 수 있습니다.
 - 수동 켜기·끄기: 저장소 루트에서 `powershell -NoProfile -ExecutionPolicy Bypass -File Start-Widget.ps1`(종료는 `Stop-Widget.ps1`). 로그인 자동 시작을 다시 등록하려면 `Enable-Startup.ps1`을 실행합니다.
-- 색상은 [theme.json](theme.json)의 OKLCH 값으로 정의되어 있으며, 수정 후 위젯을 다시 실행하면 반영됩니다.
+- 색상은 [theme.json](theme.json)의 3-Tier OKLCH 토큰(라이트·다크 모드)으로 정의되어 있습니다. 기본값(`widget.theme: "system"`)은 Windows 앱 테마를 실시간으로 따르며, 위젯 헤더의 테마 토글 버튼이나 오른쪽 클릭 메뉴(**테마**)로 라이트·다크를 즉시 전환할 수 있습니다(수동 선택은 `data/theme-preference.txt`에 저장되며, 이 파일을 지우면 다시 `settings.json`의 `widget.theme`을 따릅니다).
 
 ## 문제가 생기면
 
 1. `ADE` 폴더에서 `npm run doctor`를 실행하면 준비물, 설정, 포트, 연결별 상태와 해결 방법을 한 줄씩 확인할 수 있습니다.
-2. 위젯이 실제로 읽은 설정은 `app\AdeNext.exe --print-settings`로 확인합니다.
+2. 위젯이 실제로 읽은 설정은 `app\AdeBlue.exe --print-settings`로 확인합니다.
 3. 문제를 제보할 때는 GitHub Issue에 아래 명령의 출력을 붙여 넣어 주세요. 사용자 이름과 비밀 값은 자동으로 가려집니다. API 키, 토큰, `settings/.env`, 런타임 폴더의 `pi-auth.json`은 절대 공유하지 마세요.
 
    ```powershell
@@ -109,7 +110,24 @@ Windows 바탕화면 오른쪽에 고정되는 작은 위젯과, 프로젝트마
 
 5. ADE 서버가 실행 중이었다면 `ADE\restart-ade.cmd`로 다시 시작합니다.
 
-`v0.1.0`에서 올라올 때: 위젯 실행 파일과 예약 작업의 이름이 `CodexNext.exe`, `Codex Next Widget`에서 `AdeNext.exe`, `ADE Next Widget`으로 바뀌었습니다. 4단계의 설치 스크립트가 예전 이름의 예약 작업과 실행 파일을 지우고 새 이름으로 등록합니다. 설정 폴더 위치를 환경변수로 바꿔 쓰고 있었다면 `CODEXNEXT_SETTINGS_DIR`을 `ADE_SETTINGS_DIR`로 고칩니다.
+### `v0.2.x`(ADE Next)에서 올라올 때
+
+이름이 ADE Next에서 ADE Blue로 바뀌었습니다. 실행 파일은 `AdeNext.exe`에서 `AdeBlue.exe`로, 자동 시작 예약 작업은 `ADE Next Widget`에서 `ADE Blue Widget`으로 바뀝니다. 설정(`settings/`)과 데이터(`data/`)는 그대로 씁니다.
+
+- 위 1~5단계를 그대로 따르면 됩니다. 설치 스크립트가 켜져 있는 예전 위젯을 멈추고, 새 이름으로 등록한 뒤 예전 이름의 예약 작업과 실행 파일을 지웁니다.
+- 할 일·사용량 갱신을 예약해 두었다면 설치 뒤에 바로 다시 등록합니다. `app` 폴더를 지우면 예전 작업이 쓰던 실행기도 없어져, 다시 등록할 때까지 갱신이 멈춥니다. 예전 이름의 작업은 새 작업이 등록되면 함께 지워집니다. 쓰지 않는 줄은 `-Provider claude`나 `-Provider agy`로 골라 등록합니다. 주기를 바꿔 쓰고 있었다면 이때 다시 적습니다.
+
+  ```powershell
+  powershell -NoProfile -ExecutionPolicy Bypass -File Register-TodoTask.ps1
+  powershell -NoProfile -ExecutionPolicy Bypass -File Register-UsageTasks.ps1
+  ```
+
+- 할 일을 동기화 폴더로 내보내고 있었다면 파일 이름이 `ADE Blue 할 일.json`, `ADE Blue 할 일.md`로 바뀝니다. 예전 이름의 두 파일은 더 고쳐지지 않으니 직접 지웁니다. Claude가 쓰는 요청함은 예전 이름(`ADE Next 요청함.json`)도 계속 읽습니다.
+- 저장소 이름이 `ADE-Blue`로 바뀌어도 예전에 받은 폴더에서 `git pull`은 그대로 됩니다. 폴더 이름은 바꾸지 않아도 됩니다.
+
+### `v0.1.0`(Codex Next)에서 올라올 때
+
+`v0.2.0`에서 위젯 실행 파일과 예약 작업의 이름이 `CodexNext.exe`, `Codex Next Widget`에서 `AdeNext.exe`, `ADE Next Widget`으로 바뀌었습니다. `v0.2.x`를 거치지 않고 바로 올려도 설치 스크립트가 예전 이름의 예약 작업과 실행 파일을 지우고 `ADE Blue`로 등록합니다. 설정 폴더 위치를 환경변수로 바꿔 쓰고 있었다면 `CODEXNEXT_SETTINGS_DIR`을 `ADE_SETTINGS_DIR`로 고칩니다.
 
 ## 제거
 
@@ -121,7 +139,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File Uninstall.ps1
 
 ## 한계
 
-- 예약 작업 이름 `ADE Next Widget`은 PC 전체에서 하나만 등록할 수 있습니다. 같은 PC의 다른 Windows 계정이나 다른 폴더에 중복 설치하면 `Enable-Startup.ps1`이 중단됩니다. 한 PC에는 한 계정, 한 폴더에만 설치하세요.
+- 예약 작업 이름 `ADE Blue Widget`은 PC 전체에서 하나만 등록할 수 있습니다. 같은 PC의 다른 Windows 계정이나 다른 폴더에 중복 설치하면 `Enable-Startup.ps1`이 중단됩니다. 한 PC에는 한 계정, 한 폴더에만 설치하세요.
 - 위젯은 Windows 탐색기(Explorer) 바탕화면 창에 붙어 동작합니다. 바탕화면 구조가 바뀌면 일반 창으로 뜰 수 있으며, Explorer를 재시작한 뒤 위젯이 사라졌다면 `Start-Widget.ps1`으로 다시 실행하면 됩니다.
 - 화면 배율은 100·125·150·200% 렌더 검사로 확인했고, 듀얼 모니터와 원격 데스크톱 전환은 실제 장비에서 검증하지 않았습니다.
 - 할 일 영역이 비어 있을 때 위젯 높이를 내용에 맞게 더 줄이는 부분은 추후 개선 예정입니다.

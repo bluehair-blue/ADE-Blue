@@ -2,7 +2,7 @@ param([switch]$Apply)
 $ErrorActionPreference='Stop'
 $adeRoot=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 . (Join-Path $adeRoot '..\Settings.ps1')
-$settings=Get-AdeNextSettings
+$settings=Get-AdeBlueSettings
 $runtime=$settings.runtimeDir
 $port=$settings.port
 $url='http://127.0.0.1:'+$port

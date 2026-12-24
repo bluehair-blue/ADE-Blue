@@ -444,5 +444,5 @@ export function claudeFallbackBlockedError(result, { model, thinking, toolSteps 
   const target = [model, thinking].filter(Boolean).join(' ');
   const detail = result?.message ? ` (${String(result.message).replace(/\s+/g, ' ').trim().slice(0, 200)})` : '';
   const progress = toolSteps > 0 ? ` 중단 전 도구 ${toolSteps}회 실행${changedFiles ? '(파일 수정 포함)' : ''} — 다른 모델로 재위임하기 전에 현재 파일 상태를 확인하세요.` : '';
-  return `${claudeFallbackBlockedLabel(result)}${target ? ` [${target}]` : ''}${detail} — 유료 Anthropic API 자동 폴백이 차단되었습니다.${progress} claude-opus-5-5(xhigh) 등 하위 모델로 낮추거나 Gemini(Neon/Carbon)로 위임하거나 한도 리셋·재로그인 후 다시 시도하세요.`;
+  return `${claudeFallbackBlockedLabel(result)}${target ? ` [${target}]` : ''}${detail} — 유료 Anthropic API 자동 폴백이 차단되었습니다.${progress} claude-opus-5-6(high) 등 하위 모델로 낮추거나 Gemini(Neon/Carbon)로 위임하거나 한도 리셋·재로그인 후 다시 시도하세요.`;
 }

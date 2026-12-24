@@ -293,6 +293,11 @@ test('claudeApiFallbackBlocked matches only Anthropic Fable models at xhigh or m
     { provider: 'anthropic', model: 'claude-opus-5-5', thinking: 'xhigh' },
     { provider: 'anthropic', model: 'claude-opus-5-5', thinking: 'high' },
     { provider: 'anthropic', model: 'claude-sonnet-5-5', thinking: 'xhigh' },
+    { provider: 'anthropic', model: 'claude-opus-5-6', thinking: 'high' },
+    { provider: 'anthropic', model: 'claude-opus-5-6', thinking: 'xhigh' },
+    { provider: 'anthropic', model: 'claude-opus-5-6', thinking: 'max' },
+    { provider: 'anthropic', model: 'claude-sonnet-5-6', thinking: 'medium' },
+    { provider: 'anthropic', model: 'claude-sonnet-5-6', thinking: 'xhigh' },
     { provider: 'github-copilot', model: 'claude-fable-5-2', thinking: 'xhigh' },
     { provider: 'google-vertex', model: 'gemini-4-neon', thinking: 'xhigh' },
   ]) {
@@ -304,6 +309,7 @@ test('claudeApiFallbackBlocked matches only Anthropic Fable models at xhigh or m
   const err = claudeFallbackBlockedError({ status: 'exhausted', message: '429 rate limit' }, { model: 'claude-fable-5-2', thinking: 'xhigh' });
   assert.match(err, /Claude CLI 한도 소진 · 유료 API 폴백 차단 \[claude-fable-5-2 xhigh\]/);
   assert.match(err, /유료 Anthropic API 자동 폴백이 차단되었습니다/);
+  assert.match(err, /claude-opus-5-6\(high\) 등 하위 모델로 낮추거나/);
 });
 
 test('createClaudeCliFirst blocks paid Anthropic API fallback for Claude Fable 5.2 xhigh across quota and CLI failure paths', async t => {
@@ -421,10 +427,14 @@ test('createClaudeCliFirst blocks paid Anthropic API fallback for Claude Fable 5
     if (expectPattern) assert.match(res.completion.data.error, expectPattern, label);
   }
 
-  // 4) 하위 모델(Opus 5.5 xhigh/high)과 Fable high, 그리고 CLI 우선 비활성(enabled: false)은 기록 소진·실행 catch 모두 기존처럼 폴백 허용
+  // 4) 하위 모델(Opus 5.5 xhigh/high, Opus·Sonnet 5.6)과 Fable high, 그리고 CLI 우선 비활성(enabled: false)은 기록 소진·실행 catch 모두 기존처럼 폴백 허용
   for (const [label, enabled, preBlock, worker] of [
     ['opus xhigh (quota block)', true, true, { id: 'w-opus', model: 'claude-opus-5-5', thinkingLevel: 'xhigh' }],
     ['opus xhigh (runtime throw)', true, false, { id: 'w-opus-catch', model: 'claude-opus-5-5', thinkingLevel: 'xhigh' }],
+    ['opus 5.6 high (quota block)', true, true, { id: 'w-opus56', model: 'claude-opus-5-6', thinkingLevel: 'high' }],
+    ['opus 5.6 xhigh (runtime throw)', true, false, { id: 'w-opus56-catch', model: 'claude-opus-5-6', thinkingLevel: 'xhigh' }],
+    ['sonnet 5.6 medium (quota block)', true, true, { id: 'w-sonnet56', model: 'claude-sonnet-5-6', thinkingLevel: 'medium' }],
+    ['sonnet 5.6 medium (runtime throw)', true, false, { id: 'w-sonnet56-catch', model: 'claude-sonnet-5-6', thinkingLevel: 'medium' }],
     ['fable high (runtime throw)', true, false, { id: 'w-fable-h', model: 'claude-fable-5-2', thinkingLevel: 'high' }],
     ['cli disabled', false, true, { id: 'w-disabled', model: 'claude-fable-5-2', thinkingLevel: 'xhigh' }],
   ]) {

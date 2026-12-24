@@ -1,4 +1,4 @@
-﻿# ADE Next 설치. 저장소 루트에서 실행한다: powershell -NoProfile -ExecutionPolicy Bypass -File Install.ps1
+﻿# ADE Blue 설치. 저장소 루트에서 실행한다: powershell -NoProfile -ExecutionPolicy Bypass -File Install.ps1
 # 다시 돌려도 이미 된 일은 건너뛰고 설정과 데이터를 덮지 않는다. 빠진 준비물은 설치 명령만 보여 주고 멈춘다(직접 깔지 않는다).
 #   -Build           위젯을 Release에서 받지 않고 .NET 10 SDK로 직접 빌드한다
 #   -NoStartup       로그인 자동 시작(예약 작업)을 등록하지 않는다
@@ -9,9 +9,11 @@ $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath($PSScriptRoot)
 $ade = Join-Path $root 'ADE'
 $app = Join-Path $root 'app'
-$widgetExe = Join-Path $app 'AdeNext.exe'
+$widgetExe = Join-Path $app 'AdeBlue.exe'
+$runnerDir = Join-Path $app 'runner'
+$runnerExe = Join-Path $runnerDir 'AdeBlueRun.exe'
 $helperExe = Join-Path $ade 'native\desktop\bin\Release\net10.0-windows\AdeDesktop.exe'
-$releaseAsset = 'AdeNext-widget.zip'
+$releaseAsset = 'AdeBlue-widget.zip'
 
 function Write-Step([string]$Text) { Write-Host "`n== $Text" -ForegroundColor Cyan }
 function Test-Command([string]$Name) { [bool](Get-Command $Name -ErrorAction SilentlyContinue) }
@@ -110,20 +112,37 @@ Write-Host (Join-Path $root 'data')
 
 Write-Step '위젯 실행 파일'
 . (Join-Path $root 'Widget-Task.ps1')
-Stop-LegacyWidget
+# 멈춰야 할 이유가 있으면 켜져 있는 위젯을 끄기 전에 알린다.
+$legacyRunner = Get-Process -Name AdeNextRun -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $legacyJobRunner }
+if ($legacyRunner) { throw "예전 예약 작업 실행기(AdeNextRun.exe)가 돌고 있습니다. 잠시 뒤 다시 실행하세요." }
 if ($Build) {
-    $running = Get-Process -Name AdeNext -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $widgetExe }
+    $running = Get-Process -Name AdeBlue -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $widgetExe }
     if ($running) { throw "위젯이 켜져 있어 교체할 수 없습니다. 먼저 .\Stop-Widget.ps1로 끄세요." }
-    Invoke-Checked '위젯 빌드' { dotnet publish (Join-Path $root 'src\AdeNext.csproj') -c Release -o $app --nologo }
-} elseif (Test-Path -LiteralPath $widgetExe) { Write-Host "있음: $widgetExe" }
+    $runningRunner = Get-Process -Name AdeBlueRun -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $runnerExe }
+    if ($runningRunner) { throw "예약 작업 실행기(AdeBlueRun.exe)가 돌고 있습니다. 잠시 뒤 다시 실행하세요." }
+    Stop-LegacyWidget
+    Invoke-Checked '위젯 빌드' { dotnet publish (Join-Path $root 'src\AdeBlue.csproj') -c Release -o $app --nologo }
+    Invoke-Checked '예약 실행기 빌드' { dotnet publish (Join-Path $root 'src\runner\AdeBlueRun.csproj') -c Release -o $runnerDir --nologo }
+} elseif (Test-Path -LiteralPath $widgetExe) {
+    Stop-LegacyWidget
+    Write-Host "있음: $widgetExe"
+    if (!(Test-Path -LiteralPath $runnerExe) -and $hasSdk) {
+        Invoke-Checked '예약 실행기 빌드' { dotnet publish (Join-Path $root 'src\runner\AdeBlueRun.csproj') -c Release -o $runnerDir --nologo }
+    }
+}
 else {
-    $temp = Join-Path ([IO.Path]::GetTempPath()) ('adenext-widget-' + [guid]::NewGuid().ToString('N'))
+    $temp = Join-Path ([IO.Path]::GetTempPath()) ('adeblue-widget-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $temp | Out-Null
     try {
         Invoke-Checked "Release에서 $releaseAsset 받기" { gh release download --repo $repo --pattern $releaseAsset --dir $temp }
+        # 내려받기가 끝난 뒤에야 예전 위젯을 멈춰, 네트워크·릴리스 실패 시 기존 위젯이 꺼진 채 남지 않게 한다.
+        Stop-LegacyWidget
         Expand-Archive -LiteralPath (Join-Path $temp $releaseAsset) -DestinationPath $app -Force
     } finally { Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue }
-    if (!(Test-Path -LiteralPath $widgetExe)) { throw "$releaseAsset 안에 AdeNext.exe가 없습니다." }
+    if (!(Test-Path -LiteralPath $widgetExe)) { throw "$releaseAsset 안에 AdeBlue.exe가 없습니다." }
+    if (!(Test-Path -LiteralPath $runnerExe) -and $hasSdk) {
+        Invoke-Checked '예약 실행기 빌드' { dotnet publish (Join-Path $root 'src\runner\AdeBlueRun.csproj') -c Release -o $runnerDir --nologo }
+    }
 }
 # 5.1은 스크립트 블록 안의 창 프로그램(WinExe)을 파이프로 받지 않으면 기다리지 않고 출력도 버린다.
 $printed = (Invoke-Quiet { & $widgetExe --print-settings | Out-String }).Out
@@ -132,11 +151,28 @@ if (!$read.ade) { throw '위젯이 ADE 위치를 찾지 못했습니다.' }
 Write-Host "관제 주소 $($read.ade.monitorUrl), 런타임 $($read.runtimeDir), 글꼴 $($read.fontFamily)"
 
 Write-Step '시작'
-if ($NoStartup) { Write-Host '로그인 자동 시작은 등록하지 않았습니다(-NoStartup).' }
+if ($NoStartup) {
+    Write-Host '로그인 자동 시작은 등록하지 않았습니다(-NoStartup).'
+    $remainingLegacyWidgets = @(Get-LegacyWidgetTask)
+    if ($remainingLegacyWidgets.Count) {
+        Write-Host "`n예전 이름의 자동 시작 위젯 작업이 남아 있습니다: $(($remainingLegacyWidgets | ForEach-Object TaskName) -join ', ')" -ForegroundColor Yellow
+        Write-Host '다음 로그인 시 예전 위젯이 함께 뜰 수 있습니다. 새 자동 시작으로 바꾸려면 Enable-Startup.ps1, 모두 지우려면 Uninstall.ps1을 실행하세요.' -ForegroundColor Yellow
+    }
+}
 else { & (Join-Path $root 'Enable-Startup.ps1') }
 if ($NoStart) { Write-Host '위젯은 켜지 않았습니다(-NoStart).' }
 elseif ($NoStartup) { Start-Process -FilePath $widgetExe -WorkingDirectory $root; Write-Host '위젯을 켰습니다.' }
 else { & (Join-Path $root 'Start-Widget.ps1'); Write-Host '위젯을 켰습니다.' }
+
+# 할 일·사용량 갱신은 사용자가 골라 등록하는 작업이라 여기서 새로 걸지 않는다. 예전 이름으로 남은 것만 바꾸는 법을 알린다.
+$renew = @()
+if (Get-LegacyJobTask 'todo') { $renew += 'Register-TodoTask.ps1' }
+if (@(Get-LegacyJobTask 'agy-usage').Count) { $renew += 'Register-UsageTasks.ps1 -Provider agy' }
+if (@(Get-LegacyJobTask 'claude-usage').Count) { $renew += 'Register-UsageTasks.ps1 -Provider claude' }
+if ($renew) {
+    Write-Host "`n예전 이름(ADE Next)의 갱신 작업이 남아 있습니다. 아래를 실행하면 새 이름으로 바뀝니다." -ForegroundColor Yellow
+    $renew | ForEach-Object { Write-Host "  powershell -NoProfile -ExecutionPolicy Bypass -File $_" }
+}
 
 Write-Host "`n설치가 끝났습니다. 다음은 모델 연결입니다: 안내\연결\연결 만들기.md" -ForegroundColor Green
 Write-Host '점검: ADE 폴더에서 npm run doctor'

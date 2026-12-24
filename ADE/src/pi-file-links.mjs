@@ -3,15 +3,15 @@ import path from 'node:path';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 import {fromMarkdown} from 'mdast-util-from-markdown';
 
-const editorExtensions = new Set((
+export const editorExtensions = new Set((
  'md markdown mdown mkd txt rst adoc log csv tsv json jsonl jsonc ndjson yaml yml toml ini cfg conf xml xsd ' +
  'js jsx mjs cjs ts tsx mts cts html htm css scss sass less vue svelte py pyi ipynb rb rs go java kt kts ' +
  'c h cc cpp hpp cs fs fsx vb swift php lua r sql sh bash zsh fish ps1 psm1 psd1 bat cmd ' +
  'dart zig ex exs scala csproj sln props targets gradle cmake tex diff patch lock properties env'
 ).split(/\s+/));
-const editorNames = /^(readme|license|copying|changelog|dockerfile|makefile|procfile|gemfile|rakefile|\.env(?:\..*)?|\.gitignore|\.gitattributes|\.editorconfig)$/i;
+export const editorNames = /^(readme|license|copying|changelog|dockerfile|makefile|procfile|gemfile|rakefile|\.env(?:\..*)?|\.gitignore|\.gitattributes|\.editorconfig)$/i;
 // For launchable artifacts, show the containing folder instead of executing them.
-const launchable = /\.(exe|com|msi|msp|msix|scr|pif|lnk|url|hta|cpl|msc|reg|vbs|vbe|wsf|wsh|jse|appref-ms|application)$/i;
+export const launchable = /\.(exe|com|msi|msp|msix|scr|pif|lnk|url|hta|cpl|msc|reg|vbs|vbe|wsf|wsh|jse|appref-ms|application)$/i;
 // Windows Terminal hands file: links to ShellExecute, which reads each %XX as one ANSI byte, so non-ASCII names must stay unescaped.
 const shellFileURL = file => pathToFileURL(file).href.replace(/(?:%[89a-f][\da-f])+/gi, bytes => decodeURIComponent(bytes));
 
@@ -61,6 +61,25 @@ export function piFileTarget(value, cwd, options) {
   return shellFileURL(launchable.test(absolute) ? path.dirname(absolute) : absolute);
  } catch { return; }
 }
+
+// createPiFileLinks가 만든 VS Code 주소인지. 같은 파일에서 다시 만든 주소와 같아야 한다(모델이 직접 적은 다른 vscode 주소는 받지 않는다).
+function ownEditorLink(href, cwd) {
+ const prefix = 'vscode://file/';
+ if (!href.startsWith(prefix)) return;
+ try { return piFileTarget(decodeURIComponent(href.slice(prefix.length)), cwd, {literal:true}) === href ? href : undefined; } catch { return; }
+}
+// Pi는 VS Code 주소를 링크로 그리지 않고, 실행 파일도 바로 여는 file: 주소로 만든다. 변환을 거치지 않는 메시지(요약, 사용자 글)의 링크까지 piFileTarget의 규칙을 따르게 한다.
+export const withPiFileLinks = Base => class extends Base {
+ getMarkdownThemeWithSettings() {
+  const theme = super.getMarkdownThemeWithSettings(), cwd = this.sessionManager.getCwd();
+  return {...theme, resolveLink: href => {
+   const known = ownEditorLink(href, cwd) ?? piFileTarget(href, cwd);
+   if (known) return known;
+   const url = theme.resolveLink(href);
+   return url && (piFileTarget(url, cwd) ?? url);
+  }};
+ }
+};
 
 // Transform only the display copy. Source offsets let us keep headings, lists,
 // link labels and fenced examples exactly as the assistant wrote them.

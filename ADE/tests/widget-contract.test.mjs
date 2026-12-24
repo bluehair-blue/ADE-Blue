@@ -1,4 +1,4 @@
-// 바탕화면 위젯(AdeNext.exe)은 ADE와 따로 배포되므로, 위젯이 읽는 HTTP 응답, DOM 신호, 런타임 파일을 여기서 고정한다.
+// 바탕화면 위젯(AdeBlue.exe)은 ADE와 따로 배포되므로, 위젯이 읽는 HTTP 응답, DOM 신호, 런타임 파일을 여기서 고정한다.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {execFile,spawn} from 'node:child_process';

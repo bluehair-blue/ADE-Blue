@@ -2,7 +2,7 @@
 # 경유 Worker를 내 Cloudflare 계정에 올리고 ADE가 읽는 egress-hub.json을 맞춘다. 미리 할 일: npm i -g wrangler, wrangler login.
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '..\..\..\Settings.ps1')
-$settings = Get-AdeNextSettings
+$settings = Get-AdeBlueSettings
 
 if (-not (Get-Command wrangler -ErrorAction SilentlyContinue)) { throw 'wrangler가 없습니다. npm i -g wrangler 로 설치하고 wrangler login 으로 Cloudflare에 로그인한 뒤 다시 실행하세요.' }
 

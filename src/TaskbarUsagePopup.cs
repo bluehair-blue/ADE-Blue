@@ -1,29 +1,38 @@
 using System.Diagnostics;
 using System.Drawing.Drawing2D;
 using System.Globalization;
+using System.Text.RegularExpressions;
 
-namespace AdeNext;
+namespace AdeBlue;
 
+// 공급자가 실패했으면 Message는 비어 있고 까닭은 UsageRefresher.FailureOf에 있다.
 sealed record RefreshRunResult(bool Ok, string Message);
 
-// 수동 새로고침: 공급자별 동시 실행 방지, 성공 시 5초 쿨다운, 45초 타임아웃 프로세스 트리 종료, 종료 시 정리.
-sealed class UsageRefresher : IDisposable
+// 손으로 누른 새로고침과 낡은 값의 자동 새로고침: 한 번에 하나만 돌고, 성공 시 5초 쿨다운, 45초 타임아웃 프로세스 트리 종료, 종료 시 정리.
+// 상태를 만지고 시작과 끝을 알리는 일은 UI 스레드에서만 한다. 프로세스를 띄우고 기다리는 일만 밖에서 한다.
+sealed partial class UsageRefresher : IDisposable
 {
     readonly string root;
     readonly string dataDir;
-    readonly HashSet<string> inFlight = new(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<string, long> lastSucceededTick = new(StringComparer.OrdinalIgnoreCase);
+    readonly Dictionary<string, long> lastTriedTick = new(StringComparer.OrdinalIgnoreCase);
+    readonly Dictionary<string, (string Message, string? ObservedAt)> failures = new(StringComparer.OrdinalIgnoreCase);
+    readonly Func<long> tick;
+    readonly Func<ProcessStartInfo, Process?> start;
     readonly CancellationTokenSource shutdownCts = new();
     const long CooldownMs = 5000;
     const int TimeoutMs = 45000;
+    const long AutoIntervalMs = 10 * 60_000;
 
+    internal event Action? RefreshStarted;
     internal event Action<RefreshRunResult>? RefreshCompleted;
-    internal RefreshRunResult? LastResult { get; private set; }
 
-    internal UsageRefresher(string root, string dataDir) { this.root = root; this.dataDir = dataDir; }
+    internal UsageRefresher(string root, string dataDir, Func<long>? tick = null, Func<ProcessStartInfo, Process?>? start = null)
+        => (this.root, this.dataDir, this.tick, this.start) = (root, dataDir, tick ?? (() => Environment.TickCount64), start ?? Process.Start);
 
-    internal bool IsRefreshing(string provider) { lock (inFlight) return inFlight.Contains(provider); }
-    internal bool AnyRefreshing { get { lock (inFlight) return inFlight.Count > 0; } }
+    internal bool AnyRefreshing { get; private set; }
+    // 지금 보이는 값을 새로 읽으려다 실패한 까닭. 게시 스크립트는 실패하면 앞선 관측 시각을 남기므로, 시각이 달라졌으면 그 뒤에 예약 작업이 성공한 것이다.
+    internal string? FailureOf(string provider, UsageReading? reading) => failures.TryGetValue(provider, out var last) && last.ObservedAt == reading?.ObservedAt ? last.Message : null;
 
     internal string? FindScript(string provider)
     {
@@ -66,232 +75,246 @@ sealed class UsageRefresher : IDisposable
         return null;
     }
 
-    internal async Task<RefreshRunResult> RefreshAllAsync(IReadOnlyList<UsageRow> rows)
+    // 위젯의 1분 타이머가 부른다. 낡은 값은 실패했든 손으로 눌렀든 공급자마다 10분에 한 번을 넘기지 않는다. 새로 읽을 값이 없으면 null이다.
+    internal Task<RefreshRunResult>? RefreshStale(IReadOnlyList<UsageRow> rows, IReadOnlyDictionary<string, UsageReading> readings, DateTimeOffset now)
+    {
+        if (AnyRefreshing) return null;
+        // 낡기 전의 시도는 세지 않는다. 세면 초기화 무렵에 손으로 눌렀을 때 초기화된 뒤의 값이 10분까지 늦는다.
+        bool TriedLately(string provider, TimeSpan overdue) => lastTriedTick.TryGetValue(provider, out var last) && tick() - last < Math.Min(AutoIntervalMs, overdue.TotalMilliseconds);
+        var due = rows.Where(row => readings.TryGetValue(row.Id, out var reading) && Usage.Overdue(reading, now) is { Ticks: > 0 } overdue && !TriedLately(row.Id, overdue) && FindScript(row.Id) is not null).ToArray();
+        return due.Length == 0 ? null : RefreshAllAsync(due, readings);
+    }
+
+    internal async Task<RefreshRunResult> RefreshAllAsync(IReadOnlyList<UsageRow> rows, IReadOnlyDictionary<string, UsageReading> readings)
     {
         RefreshRunResult outcome;
+        AnyRefreshing = true;
         try
         {
             var targets = new List<(UsageRow Row, string Script)>();
             var missing = new List<string>();
             foreach (var row in rows)
             {
-                if (FindScript(row.Id) is { } script) targets.Add((row, script));
-                else missing.Add(row.Label);
+                if (FindScript(row.Id) is not { } script) missing.Add(row.Label);
+                else if (!lastSucceededTick.TryGetValue(row.Id, out var last) || tick() - last >= CooldownMs) targets.Add((row, script));
             }
-            if (targets.Count == 0)
+            foreach (var (row, _) in targets) lastTriedTick[row.Id] = tick();
+            var observed = targets.Select(t => readings.GetValueOrDefault(t.Row.Id)?.ObservedAt).ToArray();
+            var tasks = targets.Select(t => RunOneAsync(t.Row, t.Script)).ToArray();
+            RefreshStarted?.Invoke();
+            var reasons = await Task.WhenAll(tasks);
+            for (var i = 0; i < reasons.Length; i++)
             {
-                outcome = new(false, missing.Count > 0 ? $"스크립트 없음 ({string.Join(", ", missing)})" : "갱신 대상 없음");
-                LastResult = outcome;
-                RefreshCompleted?.Invoke(outcome);
-                return outcome;
+                var id = targets[i].Row.Id;
+                // 실패한 실행은 쿨다운에 넣지 않아 사용자가 즉시 재시도할 수 있게 한다.
+                if (reasons[i] is { } reason) failures[id] = (reason, observed[i]);
+                else { failures.Remove(id); lastSucceededTick[id] = tick(); }
             }
-
-            var pwsh = ResolvePwsh();
-            if (pwsh is null)
-            {
-                outcome = new(false, "pwsh 7.5+ 필요");
-                LastResult = outcome;
-                RefreshCompleted?.Invoke(outcome);
-                return outcome;
-            }
-
-            var tasks = targets.Select(t => RunOneAsync(pwsh, t.Row, t.Script)).ToArray();
-            var results = await Task.WhenAll(tasks);
-            var failed = results.Where(r => !r.Ok).ToList();
-            if (failed.Count == 0)
-            {
-                var note = missing.Count > 0 ? $" · 스크립트 없음: {string.Join(", ", missing)}" : "";
-                outcome = new(true, "갱신 완료" + note);
-            }
-            else
-            {
-                outcome = new(false, string.Join(" · ", failed.Select(f => f.Message)));
-            }
+            outcome = missing.Count == rows.Count ? new(false, $"스크립트 없음 ({string.Join(", ", missing)})")
+                : reasons.Any(reason => reason is not null) ? new(false, "")
+                : new(true, "갱신 완료" + (missing.Count > 0 ? $" · 스크립트 없음: {string.Join(", ", missing)}" : ""));
         }
         catch (Exception ex)
         {
             outcome = new(false, "갱신 오류: " + ex.Message);
         }
-        LastResult = outcome;
+        AnyRefreshing = false;
         RefreshCompleted?.Invoke(outcome);
         return outcome;
     }
 
-    async Task<RefreshRunResult> RunOneAsync(string pwsh, UsageRow row, string script)
+    // 성공하면 null, 실패하면 까닭이다.
+    async Task<string?> RunOneAsync(UsageRow row, string script)
     {
-        var now = Environment.TickCount64;
-        lock (inFlight)
-        {
-            if (inFlight.Contains(row.Id)) return new(false, $"{row.Label}: 실행 중");
-            if (lastSucceededTick.TryGetValue(row.Id, out var last) && now - last < CooldownMs)
-                return new(true, $"{row.Label}: 방금 갱신됨");
-            inFlight.Add(row.Id);
-        }
-        var succeeded = false;
         try
         {
-            var psi = new ProcessStartInfo(pwsh)
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                WorkingDirectory = root
-            };
-            psi.ArgumentList.Add("-NoProfile");
-            psi.ArgumentList.Add("-NonInteractive");
-            psi.ArgumentList.Add("-WindowStyle");
-            psi.ArgumentList.Add("Hidden");
-            psi.ArgumentList.Add("-File");
-            psi.ArgumentList.Add(script);
-            psi.ArgumentList.Add("-DataDirectory");
-            psi.ArgumentList.Add(dataDir);
-
-            using var process = Process.Start(psi);
-            if (process is null) return new(false, $"{row.Label}: 실행 실패");
+            // 띄우는 데 20ms쯤 걸린다. 위젯이 멈칫하지 않게 UI 스레드 밖에서 한다.
+            using var process = await Task.Run(() => Launch(script)).ConfigureAwait(false);
+            if (process is null) return "pwsh 7.5+ 필요";
             var stdoutTask = process.StandardOutput.ReadToEndAsync();
             var stderrTask = process.StandardError.ReadToEndAsync();
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(shutdownCts.Token);
             cts.CancelAfter(TimeoutMs);
             try
             {
-                await process.WaitForExitAsync(cts.Token);
+                await process.WaitForExitAsync(cts.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
                 try { process.Kill(entireProcessTree: true); } catch { }
-                return new(false, shutdownCts.IsCancellationRequested ? $"{row.Label}: 취소됨" : $"{row.Label}: 시간 초과");
+                return $"{row.Label}: {(shutdownCts.IsCancellationRequested ? "취소됨" : "시간 초과")}";
             }
             // 자식이 파이프 핸들을 상속해 남아 있어도 무한 대기하지 않도록 출력 읽기를 2초로 제한한다.
             var err = "";
-            try { err = (await stderrTask.WaitAsync(TimeSpan.FromSeconds(2))).Trim(); } catch { }
-            try { _ = await stdoutTask.WaitAsync(TimeSpan.FromSeconds(1)); } catch { }
-            if (process.ExitCode == 0) { succeeded = true; return new(true, $"{row.Label}: 완료"); }
-            var firstLine = err.Split('\n', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Trim() ?? $"종료 코드 {process.ExitCode}";
-            if (firstLine.Length > 48) firstLine = firstLine[..48] + "…";
-            return new(false, $"{row.Label}: {firstLine}");
+            try { err = (await stderrTask.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false)).Trim(); } catch { }
+            try { _ = await stdoutTask.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false); } catch { }
+            // 거절은 예약 작업이 먼저 더 새 값을 게시했다는 뜻이다.
+            if (process.ExitCode == 0 || err.Contains("Refusing older usage reading")) return null;
+            var reason = ReasonOf(err) ?? $"종료 코드 {process.ExitCode}";
+            if (reason.Length > 48) reason = reason[..48] + "…";
+            return $"{row.Label}: {reason}";
         }
         catch (Exception ex)
         {
-            return new(false, $"{row.Label}: {ex.Message}");
-        }
-        finally
-        {
-            lock (inFlight)
-            {
-                inFlight.Remove(row.Id);
-                // 실패한 실행은 쿨다운에 넣지 않아 사용자가 즉시 재시도할 수 있게 한다.
-                if (succeeded) lastSucceededTick[row.Id] = Environment.TickCount64;
-            }
+            return $"{row.Label}: {ex.Message}";
         }
     }
 
-    public void Dispose()
+    // pwsh가 없으면 null이다.
+    Process? Launch(string script)
     {
-        try { shutdownCts.Cancel(); } catch { }
-        shutdownCts.Dispose();
+        if (ResolvePwsh() is not { } pwsh) return null;
+        var psi = new ProcessStartInfo(pwsh)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            WorkingDirectory = root
+        };
+        foreach (var argument in new[] { "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-File", script, "-DataDirectory", dataDir }) psi.ArgumentList.Add(argument);
+        return start(psi);
     }
+
+    // 조회 도구는 "Claude usage unavailable: 까닭" 한 줄을 적는다. pwsh가 던진 오류는 첫 줄이 스크립트 경로이고, 까닭은 틀린 곳을 가리키는 물결줄 다음에 온다.
+    internal static string? ReasonOf(string error)
+    {
+        const string told = "usage unavailable:";
+        var lines = AnsiColor().Replace(error, "").Split('\n').Select(line => line.Trim().TrimStart('|', ' ')).Where(line => line.Length > 0).ToArray();
+        var reason = lines.FirstOrDefault(line => line.Contains(told))?.Split(told)[^1].Trim() ?? lines.Skip(Array.FindLastIndex(lines, line => line.StartsWith('~')) + 1).FirstOrDefault();
+        return string.IsNullOrEmpty(reason) ? null : reason;
+    }
+    [GeneratedRegex(@"\x1b\[[0-9;]*m")] private static partial Regex AnsiColor();
+
+    // 막 띄우는 중인 조회가 이 토큰을 보고 프로세스를 거두므로 토큰은 없애지 않는다.
+    public void Dispose() => shutdownCts.Cancel();
 }
 
 sealed class TaskbarUsagePopup : Form
 {
     readonly IReadOnlyList<UsageRow> rows;
     readonly UsageRefresher refresher;
-    readonly Action onClosed;
-    readonly Rectangle anchorBar;
-    readonly Rectangle workArea;
-    readonly Color bgColor, cardColor, fgColor, secondaryColor, mutedColor, accentColor, progressColor, borderColor, attentionColor, hoverColor;
+    // 닫히기 직전에 부른다. 막대가 쓰던 앱에 전경을 먼저 돌려준다.
+    readonly Action closing;
+    Rectangle anchorBar;
+    Rectangle workArea;
+    Color bgColor, cardColor, fgColor, secondaryColor, mutedColor, accentColor, progressColor, borderColor, trackColor, attentionColor, hoverColor;
     readonly string fontFamily;
     readonly bool preview;
-    readonly float scale;
-    readonly Font titleFont, normalFont, smallFont, boldSmallFont;
+    readonly Func<DateTimeOffset> clock;
+    float scale;
+    Font titleFont = null!, normalFont = null!, smallFont = null!, boldSmallFont = null!;
     readonly Button refreshButton = new();
     readonly List<(Rectangle Rect, string Url)> linkTargets = [];
     IReadOnlyDictionary<string, UsageReading> readings;
     IReadOnlySet<string> readErrors;
-    string statusNote = "";
-    bool statusIsError;
+    // 이 팝업이 떠 있는 동안 끝난 새로고침.
+    RefreshRunResult? outcome;
     Point? hoverPoint;
 
     const int LogicalWidth = 340;
+    const int MA_ACTIVATE = 1;
     int S(int logical) => (int)Math.Round(logical * scale, MidpointRounding.AwayFromZero);
+
+    protected override bool ShowWithoutActivation => true;
+
+    // TopMost 속성을 쓰면 호버로 뜨는 순간 포커스를 가져가 올라간 할 일 위젯이 내려간다.
+    protected override CreateParams CreateParams
+    {
+        get
+        {
+            var cp = base.CreateParams;
+            if (!preview) cp.ExStyle |= TaskbarUsageBar.WS_EX_TOPMOST | TaskbarUsageBar.WS_EX_NOACTIVATE | TaskbarUsageBar.WS_EX_TOOLWINDOW;
+            return cp;
+        }
+    }
+
+    // 눌러서 고정한 팝업은 마우스가 떠나도 남고, Esc나 포커스 상실로 닫힌다.
+    internal bool Pinned { get; private set; }
+    // 고정하기 직전에 전경이던 창. 우리 관제 창일 수도 있다.
+    internal IntPtr ForegroundBefore { get; private set; }
+
+    internal void Pin()
+    {
+        Pinned = true;
+        ForegroundBefore = TaskbarHost.GetForegroundWindow();
+        TaskbarHost.SetForegroundWindow(Handle);
+    }
+
+    protected override void OnDeactivate(EventArgs e)
+    {
+        base.OnDeactivate(e);
+        if (preview || IsDisposed || !IsHandleCreated) return;
+        // 활성화가 옮겨 가는 도중에 닫으면 우리 관제 창을 눌렀을 때 그 창이 포커스를 얻지 못한다.
+        BeginInvoke(() => { if (!IsDisposed && TaskbarHost.GetForegroundWindow() != Handle) Close(); });
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == TaskbarUsageBar.WM_MOUSEACTIVATE)
+        {
+            // WS_EX_NOACTIVATE 창을 누르면 Windows는 이 스레드 안에서만 활성 창으로 만들고 전경은 쓰던 앱에 둔다. 그러면 Esc가 그 앱으로 간다.
+            Pin();
+            m.Result = (IntPtr)MA_ACTIVATE;
+            return;
+        }
+        base.WndProc(ref m);
+    }
 
     internal TaskbarUsagePopup(
         IReadOnlyList<UsageRow> rows,
         IReadOnlyDictionary<string, UsageReading> readings,
         IReadOnlySet<string> readErrors,
         UsageRefresher refresher,
-        Action reloadData,
-        Action onClosed,
-        Dictionary<string, string> palette,
+        Action closing,
+        ThemeTokens theme,
         string fontFamily,
         float scale,
         Rectangle anchorBar,
         Rectangle workArea,
-        bool preview = false)
+        bool preview = false,
+        Func<DateTimeOffset>? clock = null)
     {
         this.rows = rows;
         this.readings = readings;
         this.readErrors = readErrors;
         this.refresher = refresher;
-        this.onClosed = onClosed;
+        this.closing = closing;
         this.anchorBar = anchorBar;
         this.workArea = workArea;
         this.fontFamily = fontFamily;
         this.preview = preview;
-        this.scale = scale;
+        this.clock = clock ?? (() => DateTimeOffset.Now);
 
-        bgColor = Oklch.Parse(palette["background"]);
-        cardColor = Oklch.Parse(palette["card"]);
-        hoverColor = Oklch.Parse(palette["cardHover"]);
-        fgColor = Oklch.Parse(palette["foreground"]);
-        secondaryColor = Oklch.Parse(palette["secondary"]);
-        mutedColor = Oklch.Parse(palette["muted"]);
-        accentColor = Oklch.Parse(palette["accent"]);
-        progressColor = Oklch.Parse(palette["progress"]);
-        borderColor = Oklch.Parse(palette["border"]);
-        attentionColor = Oklch.Parse(palette["attention"]);
-
-        Font Make(float px, FontStyle style) => new(fontFamily, MathF.Floor(px * scale), style, GraphicsUnit.Pixel);
-        titleFont = Make(15, FontStyle.Bold);
-        normalFont = Make(13, FontStyle.Bold);
-        smallFont = Make(12, FontStyle.Regular);
-        boldSmallFont = Make(12, FontStyle.Bold);
-
+        Text = "ADE Blue 사용량 상세";
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
-        TopMost = !preview;
         StartPosition = FormStartPosition.Manual;
         AutoScaleMode = AutoScaleMode.None;
         DoubleBuffered = true;
         KeyPreview = true;
-        BackColor = bgColor;
-        ForeColor = fgColor;
 
         refreshButton.FlatStyle = FlatStyle.Flat;
         refreshButton.FlatAppearance.BorderSize = 1;
-        refreshButton.FlatAppearance.BorderColor = borderColor;
-        refreshButton.FlatAppearance.MouseOverBackColor = hoverColor;
-        refreshButton.FlatAppearance.MouseDownBackColor = hoverColor;
-        refreshButton.BackColor = cardColor;
-        refreshButton.ForeColor = secondaryColor;
-        refreshButton.Font = smallFont;
         refreshButton.Cursor = Cursors.Hand;
-        refreshButton.Text = refresher.AnyRefreshing ? "갱신 중…" : "새로고침";
-        refreshButton.Enabled = !refresher.AnyRefreshing;
-        if (refresher.AnyRefreshing) statusNote = "사용량을 확인하는 중입니다…";
-        refreshButton.Click += async (_, _) => await TriggerRefreshAsync();
+        // WinForms는 잠긴 단추의 글자를 바탕색에서 어둡게 만든 색으로 그린다. 다크 테마에서는 바탕에 묻혀 보이지 않는다.
+        refreshButton.Paint += (_, e) =>
+        {
+            if (refreshButton.Enabled) return;
+            var inside = Rectangle.Inflate(refreshButton.ClientRectangle, -2, -2);
+            using var card = new SolidBrush(cardColor);
+            e.Graphics.FillRectangle(card, inside);
+            TextRenderer.DrawText(e.Graphics, refreshButton.Text, refreshButton.Font, inside, mutedColor, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        };
+        SyncButton();
+        refreshButton.Click += (_, _) => _ = refresher.RefreshAllAsync(rows, this.readings);
         Controls.Add(refreshButton);
-        if (!preview) refresher.RefreshCompleted += OnRefreshCompleted;
-
-        var size = ComputePopupSize();
-        var bounds = TaskbarLayout.ClampPopupBounds(anchorBar, size, workArea, S(8));
-        Bounds = bounds;
-        refreshButton.Bounds = new Rectangle(Width - S(14) - S(76), S(14), S(76), S(26));
-        ApplyRoundedRegion();
+        if (!preview) { refresher.RefreshStarted += SyncButton; refresher.RefreshCompleted += OnRefreshCompleted; }
+        ApplyTheme(theme);
+        ApplyScale(scale);
+        Arrange();
 
         KeyDown += (_, e) => { if (e.KeyCode == Keys.Escape) Close(); };
-        if (!preview) Deactivate += (_, _) => Close();
         MouseMove += (_, e) =>
         {
             hoverPoint = e.Location;
@@ -308,60 +331,93 @@ sealed class TaskbarUsagePopup : Form
         };
     }
 
+    internal void ApplyTheme(ThemeTokens tokens)
+    {
+        if (IsDisposed) return;
+        bgColor = tokens.Canvas;
+        cardColor = tokens.Card;
+        hoverColor = tokens.CardHover;
+        fgColor = tokens.TextPrimary;
+        secondaryColor = tokens.TextSecondary;
+        mutedColor = tokens.TextMuted;
+        accentColor = tokens.AccentInk;
+        progressColor = tokens.GaugeFill;
+        borderColor = tokens.BorderSubtle;
+        trackColor = tokens.GaugeTrack;
+        attentionColor = tokens.Attention;
+        BackColor = bgColor;
+        ForeColor = fgColor;
+        refreshButton.FlatAppearance.BorderColor = borderColor;
+        refreshButton.FlatAppearance.MouseOverBackColor = hoverColor;
+        refreshButton.FlatAppearance.MouseDownBackColor = hoverColor;
+        refreshButton.BackColor = cardColor;
+        refreshButton.ForeColor = secondaryColor;
+        refreshButton.Invalidate();
+        Invalidate();
+    }
+
     internal void UpdateUsage(IReadOnlyDictionary<string, UsageReading> nextReadings, IReadOnlySet<string> nextErrors)
     {
         if (IsDisposed) return;
         readings = nextReadings;
         readErrors = nextErrors;
-        var nextSize = ComputePopupSize();
-        if (nextSize != Size)
-        {
-            Bounds = TaskbarLayout.ClampPopupBounds(anchorBar, nextSize, workArea, S(8));
-            refreshButton.Bounds = new Rectangle(Width - S(14) - S(76), S(14), S(76), S(26));
-            ApplyRoundedRegion();
-        }
+        if (ComputePopupSize() != Size) Arrange();
         Invalidate();
     }
 
-    void OnRefreshCompleted(RefreshRunResult result)
+    // 열려 있는 동안 배율이 바뀌거나 막대가 자리를 옮기면 막대가 부른다.
+    internal void Follow(float nextScale, Rectangle bar, Rectangle area)
     {
-        if (IsDisposed || !IsHandleCreated) return;
-        try
-        {
-            BeginInvoke((Action)(() =>
-            {
-                if (IsDisposed) return;
-                statusNote = result.Message;
-                statusIsError = !result.Ok;
-                refreshButton.Text = "새로고침";
-                refreshButton.Enabled = true;
-                Invalidate();
-            }));
-        }
-        catch (InvalidOperationException) { }
+        if (IsDisposed || (nextScale == scale && bar == anchorBar && area == workArea)) return;
+        (anchorBar, workArea) = (bar, area);
+        if (nextScale != scale) ApplyScale(nextScale);
+        Arrange();
+        Invalidate();
     }
 
-    async Task TriggerRefreshAsync()
+    void ApplyScale(float factor)
     {
-        if (IsDisposed || refresher.AnyRefreshing) return;
-        refreshButton.Enabled = false;
-        refreshButton.Text = "갱신 중…";
-        statusNote = "사용량을 확인하는 중입니다…";
-        statusIsError = false;
+        Font[] old = [titleFont, normalFont, smallFont, boldSmallFont];
+        scale = factor;
+        Font Make(float px, FontStyle style) => new(fontFamily, MathF.Floor(px * scale), style, GraphicsUnit.Pixel);
+        titleFont = Make(15, FontStyle.Bold);
+        normalFont = Make(13, FontStyle.Bold);
+        smallFont = Make(12, FontStyle.Regular);
+        boldSmallFont = Make(12, FontStyle.Bold);
+        refreshButton.Font = smallFont;
+        foreach (var f in old) f?.Dispose();
+    }
+
+    void Arrange()
+    {
+        Bounds = TaskbarLayout.ClampPopupBounds(anchorBar, ComputePopupSize(), workArea, S(8));
+        refreshButton.Bounds = new Rectangle(Width - S(14) - S(76), S(14), S(76), S(26));
+        ApplyRoundedRegion();
+    }
+
+    // 배율은 막대가 새 자리와 함께 Follow로 준다. WinForms의 제안대로 창만 커지면 글자와 배치가 옛 배율로 남는다.
+    protected override void OnDpiChanged(DpiChangedEventArgs e)
+    {
+        e.Cancel = true;
+        base.OnDpiChanged(e);
+    }
+
+    void SyncButton()
+    {
+        refreshButton.Enabled = !refresher.AnyRefreshing;
+        refreshButton.Text = refresher.AnyRefreshing ? "갱신 중…" : "새로고침";
         Invalidate();
-        try
-        {
-            await refresher.RefreshAllAsync(rows);
-        }
-        catch (Exception ex)
-        {
-            if (IsDisposed) return;
-            statusNote = "갱신 오류: " + ex.Message;
-            statusIsError = true;
-            refreshButton.Text = "새로고침";
-            refreshButton.Enabled = true;
-            Invalidate();
-        }
+    }
+
+    void OnRefreshCompleted(RefreshRunResult result) { outcome = result; SyncButton(); }
+
+    // 맨 아래 문구. 닫혀 있을 때 돈 자동 새로고침이 실패했으면 그 까닭도 보인다.
+    (string Text, bool Urgent) Status()
+    {
+        if (refresher.AnyRefreshing) return ("사용량을 확인하는 중입니다…", false);
+        if (outcome is { Ok: false, Message.Length: > 0 }) return (outcome.Message, true);
+        var reasons = string.Join(" · ", rows.Select(row => refresher.FailureOf(row.Id, readings.GetValueOrDefault(row.Id))).OfType<string>().Distinct());
+        return reasons.Length > 0 ? (reasons, true) : (outcome?.Message ?? "", false);
     }
 
     Size ComputePopupSize()
@@ -404,13 +460,12 @@ sealed class TaskbarUsagePopup : Form
 
         y += S(38);
 
-        var now = DateTimeOffset.Now;
+        var now = clock();
         var cardW = Width - pad * 2;
         foreach (var row in rows)
         {
             readings.TryGetValue(row.Id, out var reading);
             var hasErr = readErrors.Contains(row.Id);
-            var warned = TaskbarLayout.IsProviderWarned(reading, hasErr, now);
             var windows = reading?.Windows ?? [];
             var winCount = Math.Max(1, windows.Length);
             var cardH = S(10 + 20 + 8 + winCount * 34 + 18 + 10);
@@ -424,23 +479,26 @@ sealed class TaskbarUsagePopup : Form
             var cx = cardRect.Left + S(12);
             var innerW = cardW - S(24);
 
-            var labelText = row.Link is not null ? row.Label + " ↗" : row.Label;
             var labelRect = new Rectangle(cx, cy, S(120), S(20));
             var hovered = row.Link is not null && hoverPoint.HasValue && labelRect.Contains(hoverPoint.Value);
-            TextRenderer.DrawText(g, labelText, normalFont, labelRect, hovered ? accentColor : (warned ? attentionColor : fgColor),
-                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
-            if (row.Link is not null) linkTargets.Add((labelRect, row.Link));
+            var labelColor = hovered ? accentColor : fgColor;
+            var textFlags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis;
+            var maxLabelW = row.Link is not null ? S(104) : S(120);
+            TextRenderer.DrawText(g, row.Label, normalFont, new Rectangle(cx, cy, maxLabelW, S(20)), labelColor, textFlags);
+            if (row.Link is not null)
+            {
+                var rawW = Math.Min(maxLabelW, TextRenderer.MeasureText(g, row.Label, normalFont, new Size(int.MaxValue, int.MaxValue),
+                    TextFormatFlags.SingleLine | TextFormatFlags.NoPadding).Width);
+                var arrowPx = Math.Max(8, S(9));
+                var arrowGap = Math.Max(4, S(5));
+                var arrowY = MathF.Round(cy + (S(20) - arrowPx) / 2f);
+                Widget.DrawExternalArrowIcon(g, hovered ? accentColor : mutedColor, cx + rawW + arrowGap, arrowY, arrowPx, scale);
+                linkTargets.Add((labelRect, row.Link));
+            }
 
-            var badge = reading is null
-                ? (hasErr ? "파일 오류" : "조회 대기")
-                : reading.Status switch
-                {
-                    "needs_login" => "로그인 필요",
-                    "error" => "갱신 실패",
-                    _ => Usage.Stale(reading, now) ? "이전 값" : "정상"
-                };
+            var (badge, urgent) = UsageState.PopupBadge(reading, hasErr, now);
             TextRenderer.DrawText(g, badge, smallFont, new Rectangle(cx + S(120), cy, innerW - S(120), S(20)),
-                warned ? attentionColor : mutedColor,
+                urgent ? attentionColor : mutedColor,
                 TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
             cy += S(28);
 
@@ -448,26 +506,23 @@ sealed class TaskbarUsagePopup : Form
             {
                 var emptyText = TaskbarLayout.EmptyStatusText(reading, hasErr);
                 TextRenderer.DrawText(g, emptyText, smallFont, new Rectangle(cx, cy, innerW, S(24)),
-                    warned ? attentionColor : mutedColor,
+                    UsageState.EmptyNeedsAction(reading, hasErr) ? attentionColor : mutedColor,
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
                 cy += S(34);
             }
             else
             {
-                DateTimeOffset observedAt = default;
-                var hasObserved = reading is not null && DateTimeOffset.TryParse(reading.ObservedAt, out observedAt);
                 foreach (var win in windows)
                 {
                     var rem = TaskbarLayout.RemainingPercent(win.UsedPercent);
-                    var winAttn = TaskbarLayout.IsWindowAttention(reading, hasErr, rem, now);
-                    var resetPassed = hasObserved && Usage.WindowResetPassed(win, observedAt, now);
-                    var leftLabel = $"{win.Label} · {TaskbarLayout.FormatPercent(rem)} 남음";
-                    var resetText = resetPassed ? "초기화 지남 · 새로고침 필요"
+                    var tone = UsageState.ToneOf(reading!, win, now);
+                    var leftLabel = $"{win.Label} · {UsageState.RemainingText(rem, tone)}";
+                    var resetText = tone == UsageTone.Reset ? "초기화 지남 · 새 값 대기"
                         : win.ResetAt is not null ? "재설정 " + KoreaTime(win.ResetAt)
                         : win.ResetLabel is not null ? win.ResetLabel : "";
 
                     TextRenderer.DrawText(g, leftLabel, boldSmallFont, new Rectangle(cx, cy, innerW / 2 + S(20), S(18)),
-                        winAttn ? attentionColor : fgColor,
+                        tone switch { UsageTone.Low => attentionColor, UsageTone.Normal => fgColor, _ => mutedColor },
                         TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
                     if (resetText.Length > 0)
                     {
@@ -476,13 +531,9 @@ sealed class TaskbarUsagePopup : Form
                             TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
                     }
                     var barRect = new Rectangle(cx, cy + S(21), innerW, Math.Max(3, S(5)));
-                    using (var trackBrush = new SolidBrush(borderColor)) g.FillRectangle(trackBrush, barRect);
-                    var fillW = (int)Math.Round(barRect.Width * rem / 100.0);
-                    if (fillW > 0)
-                    {
-                        using var fillBrush = new SolidBrush(winAttn ? attentionColor : progressColor);
-                        g.FillRectangle(fillBrush, barRect.X, barRect.Y, fillW, barRect.Height);
-                    }
+                    Widget.FillRule(g, trackColor, barRect.X, barRect.Y, barRect.Width, barRect.Height);
+                    var fillColor = tone switch { UsageTone.Low => attentionColor, UsageTone.Normal => progressColor, _ => mutedColor };
+                    Widget.FillRule(g, fillColor, barRect.X, barRect.Y, UsageState.GaugeFill(barRect.Width, rem, tone), barRect.Height);
                     cy += S(34);
                 }
             }
@@ -494,12 +545,10 @@ sealed class TaskbarUsagePopup : Form
             y += cardH + S(8);
         }
 
-        if (statusNote.Length > 0)
-        {
-            TextRenderer.DrawText(g, statusNote, smallFont, new Rectangle(pad, Height - S(24), Width - pad * 2, S(18)),
-                statusIsError ? attentionColor : mutedColor,
-                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
-        }
+        var (status, statusUrgent) = Status();
+        TextRenderer.DrawText(g, status, smallFont, new Rectangle(pad, Height - S(24), Width - pad * 2, S(18)),
+            statusUrgent ? attentionColor : mutedColor,
+            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
         if (preview && refreshButton.Width > 0 && refreshButton.Height > 0)
         {
             using var img = new Bitmap(refreshButton.Width, refreshButton.Height);
@@ -527,17 +576,17 @@ sealed class TaskbarUsagePopup : Form
         return path;
     }
 
-    protected override void OnFormClosed(FormClosedEventArgs e)
+    protected override void OnFormClosing(FormClosingEventArgs e)
     {
-        base.OnFormClosed(e);
-        onClosed();
+        base.OnFormClosing(e);
+        closing();
     }
 
     protected override void Dispose(bool disposing)
     {
         if (disposing)
         {
-            if (!preview) refresher.RefreshCompleted -= OnRefreshCompleted;
+            if (!preview) { refresher.RefreshStarted -= SyncButton; refresher.RefreshCompleted -= OnRefreshCompleted; }
             titleFont.Dispose();
             normalFont.Dispose();
             smallFont.Dispose();

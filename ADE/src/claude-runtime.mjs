@@ -11,7 +11,16 @@ import {writeRequestRecord,debugRequestRecord} from './request-records.mjs';
 import {ANTHROPIC_MODELS} from '@earendil-works/pi-ai/providers/anthropic.models';
 import {claudeExecutable} from './connections.mjs';
 import {claudeEffort,claudeSubscriptionEnvironment} from './claude-cli.mjs';
-import {routing} from './config.mjs';
+import {routing,projectsConfig} from './config.mjs';
+import {claudeHooks} from './completion-guard.mjs';
+
+// --setting-sources=로 사용자 훅은 읽지 않고, 완료 검사 훅만 싣는다. 읽기 전용 실행이나 라이브러리 루트가 없는 설치는 훅을 모두 끈다.
+export function claudeRuntimeSettings({readOnly=false,libraryRoot=projectsConfig.workspaceRoot}={}){
+ const base={autoMemoryEnabled:false,disableClaudeAiConnectors:true};
+ if(readOnly||!libraryRoot)return {disableAllHooks:true,...base};
+ const slash=value=>String(value).replace(/\\/g,'/');
+ return {hooks:claudeHooks(`"${slash(process.execPath)}" "${slash(path.join(import.meta.dirname,'completion-guard.mjs'))}" claude --worker --library "${slash(libraryRoot)}"`),...base};
+}
 // Claude Code의 Chrome 연결이 여는 MCP 서버. 서버 이름으로 허용하면 그 도구 전부(클릭, 입력, 스크립트 실행 포함)가 허용된다.
 const CHROME_SERVER='mcp__claude-in-chrome';
 // 'read'일 때 허용하는 도구: 탭 묶음 다루기, 주소 열기, 페이지와 콘솔·네트워크 읽기. 클릭·입력·스크립트·파일 올리기와 그것들을 묶어 부르는 browser_batch는 뺀다.
@@ -65,7 +74,7 @@ export async function runClaude({worker,project,promptText,message,runtimeDir,ru
  const id=sessionId||sessionFile||crypto.randomUUID(),resume=!!(sessionId||sessionFile);
  const mcp={mcpServers:{ade:{command:process.execPath,args:[path.join(import.meta.dirname,'claude-mcp.mjs')]}}};
  const nativeTools=readOnly?CLAUDE_READ_ONLY_NATIVE_TOOLS:CLAUDE_NATIVE_TOOLS,chromeTools=readOnly?[]:chromeAllowedTools(chrome);
- const args=['--print','--setting-sources=','--strict-mcp-config','--mcp-config',JSON.stringify(mcp),'--settings','{"disableAllHooks":true,"autoMemoryEnabled":false,"disableClaudeAiConnectors":true}','--disable-slash-commands','--system-prompt',promptText,'--system-prompt-snapshot','on','--tools',nativeTools.join(','),...(readOnly?['--disallowedTools',CLAUDE_READ_ONLY_DISALLOWED_TOOLS.join(',')]:[]),'--allowedTools',[...nativeTools,...tools.map(t=>'mcp__ade__'+t.name),...chromeTools].join(','),
+ const args=['--print','--setting-sources=','--strict-mcp-config','--mcp-config',JSON.stringify(mcp),'--settings',JSON.stringify(claudeRuntimeSettings({readOnly})),'--disable-slash-commands','--system-prompt',promptText,'--system-prompt-snapshot','on','--tools',nativeTools.join(','),...(readOnly?['--disallowedTools',CLAUDE_READ_ONLY_DISALLOWED_TOOLS.join(',')]:[]),'--allowedTools',[...nativeTools,...tools.map(t=>'mcp__ade__'+t.name),...chromeTools].join(','),
   // Chrome 연결은 설정으로 켠 때만 준다. 꺼 둘 때는 CLI에 저장된 기본값이 켜져 있어도 싣지 않게 한다.
   chromeTools.length?'--chrome':'--no-chrome','--output-format','stream-json','--verbose','--include-partial-messages',...(worker.model?['--model',worker.model]:[]),'--effort',claudeEffort(worker.thinkingLevel||'medium'),resume?'--resume':'--session-id',id];
  const dir=path.join(runtimeDir,'workers',worker.id,'requests');fs.mkdirSync(dir,{recursive:true});const requestId=Date.now()+'-'+crypto.randomUUID();

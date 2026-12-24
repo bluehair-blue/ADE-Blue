@@ -1,4 +1,4 @@
-import {createPiFileLinks} from './pi-file-links.mjs';
+import {createPiFileLinks,withPiFileLinks} from './pi-file-links.mjs';
 import {AUTO_RETRY_SETTINGS,createRetryReporter,retrySettingsFor} from './auto-retry.mjs';
 import {settledProviderRun} from './provider-operation-policy.mjs';
 import fs from 'node:fs';
@@ -13,6 +13,7 @@ import {vertexRouteLabel} from './vertex-routes.mjs';
 import {connectionLabel} from './connection-fallback.mjs';
 import {createTools} from './tools.mjs';
 import {createImageTools,installImageContext} from './image-context.mjs';
+import {installPiCompletionGuard} from './completion-guard.mjs';
 import {createTeamTools} from './team-tools.mjs';
 import {buildPrompt,createDateNotice,createPromptSnapshot,redact} from './prompt.mjs';
 import {writeRequestRecord,debugRequestRecord} from './request-records.mjs';
@@ -25,7 +26,7 @@ import {installPaceCommand} from './request-pacing.mjs';
 import {installNewSessionRouting} from './pi-new-input.mjs';
 import {createStatusLine} from './pi-status-line.mjs';
 import {installSplitCommand} from './pi-split.mjs';
-import {skillsDir,routing as routingConfig,agyExe,claudeExe} from './config.mjs';
+import {skillsDir,routing as routingConfig,agyExe,claudeExe,projectsConfig} from './config.mjs';
 import {agyExecutable} from './agy-cli.mjs';
 import {installAgyMain} from './agy-main.mjs';
 import {installClaudeMain} from './claude-main.mjs';
@@ -33,7 +34,7 @@ import {rawUsageOfCliMessage,resetCliMainSessions} from './cli-main-policy.mjs';
 import {createTriad,createTriadSettings,bindTriadSession,installTriadCommand,triadFile,triadStatusLabel,MAX_ROUNDS,TRIAD_MODES} from './pi-triad.mjs';
 import {findConnection,transportOf,CLAUDE_CLI_TRANSPORT,configuredConnections,claudeExecutable} from './connections.mjs';
 
-const GuardedMode=withTurnControl(withCloseGuard(InteractiveMode));
+const GuardedMode=withTurnControl(withCloseGuard(process.platform==='win32'?withPiFileLinks(InteractiveMode):InteractiveMode));
 
 // 공용 스킬은 설정의 skillsDir에서 한 벌만 읽는다. Pi 기본 위치와 프로젝트의 스킬은 싣지 않는다.
 export const sharedSkillPaths=(dir=skillsDir)=>dir&&fs.existsSync(dir)?[dir]:[];
@@ -93,6 +94,8 @@ export async function createPiHost({monitor,runtimeDir,skillsDir:skillsDirOption
   const services=await createAgentSessionServices({cwd,agentDir,settingsManager,modelRuntime:model.modelRuntime,resourceLoaderOptions:{noContextFiles:true,noExtensions:true,noSkills:true,additionalSkillPaths:sharedSkillPaths(skillsDirOption),noPromptTemplates:true,noThemes:true,systemPrompt:prompt(),appendSystemPromptOverride:()=>[],agentsFilesOverride:()=>({agentsFiles:[]}),extensionFactories:[pi=>{
    if (process.platform === 'win32') pi.registerMarkdownTransformer(createPiFileLinks(cwd));
    installImageContext(pi,{cwd,acceptsLargeBody:model.acceptsLargeBody});
+   // 완료 검사: 테스트 약화·근거 없는 완료 보고·증거 없는 화면 수정을 막는다. 라이브러리 루트가 없는 설치에서는 아무것도 하지 않는다.
+   installPiCompletionGuard(pi,{libraryRoot:projectsConfig.workspaceRoot,cwd});
    piApi=pi;const run=bindTriadSession({pi,triad:conductor,settings,capable:triadCapable,onMode:value=>{if(triadCapable)void emit('triad_mode',{mode:value.mode,models:value.seats.some(Boolean)});}});
    installTriadCommand(pi,{settings,capable:triadCapable,loadCatalog:()=>requests.request('team_models',{}),isBusy:()=>runActive,onChange:()=>conductor.refreshStatus()});
    // Pi는 세션을 바꿀 때 확장의 상태줄을 지운다. 우리 쪽 문구도 함께 비우고, 아래의 처리들이 이 세션의 문구를 다시 쓴다.

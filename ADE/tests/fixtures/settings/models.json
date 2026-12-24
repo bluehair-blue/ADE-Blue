@@ -19,6 +19,24 @@
           "inputLimits": { "images": { "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 } } }
         }
       ]
+    },
+    "google-vertex": {
+      "models": [
+        {
+          "id": "gemini-helium",
+          "name": "Gemini Helium",
+          "api": "google-vertex",
+          "baseUrl": "https://{location}-aiplatform.googleapis.com",
+          "reasoning": true,
+          "input": ["text", "image"],
+          "cost": { "input": 1.5, "output": 7.5, "cacheRead": 0.075, "cacheWrite": 0 },
+          "contextWindow": 1048576,
+          "maxTokens": 65536,
+          "thinkingLevelMap": { "off": null, "minimal": "minimal", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": null },
+          "compat": { "thinkingConfig": "level", "requiresToolCallId": true, "supportsStrictMode": true },
+          "inputLimits": { "images": { "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 } } }
+        }
+      ]
     }
   }
 }

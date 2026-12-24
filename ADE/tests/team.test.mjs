@@ -405,3 +405,58 @@ test('readOnly isolates workers at allocation time, enforces readOnly on triad o
   const triadResult = await triadRun;
   assert.equal(triadResult.tasks[0].readOnly, true);
 });
+
+test('Team rejects Gemini minimal fail-closed when agyFirst is enabled, including mixed batches, missing catalog, workerDefault, and reused minimal workerId', async t => {
+  const store = new MemoryStore(), workers = new FakeWorkers(store);
+  workers.providers = [
+    { id: 'gpt', provider: 'openai-codex', available: true, model: 'gpt-6-astra' },
+    { id: 'gemini', provider: 'google-vertex', available: true, model: 'gemini-3.5-flash' },
+    { id: 'claude', provider: 'anthropic', available: true, model: 'claude-opus-5-5' },
+  ];
+  const library = { get(id) { const p = store.state.projects.find(p => p.id === id); if (!p) throw Error('Unknown project'); return p; } };
+  let agyFirstFlag = true;
+  const team = new Team({ store, workers, library, agyFirst: () => agyFirstFlag });
+  t.after(() => team.close());
+  const main = await team.main('p1', 'gpt');
+
+  // 1) 혼합 배치 [정상 태스크, minimal 차단 태스크]에서 카탈로그가 없어도(workers.catalog 미제공) 워커·태스크 0건 생성으로 원자적 422 거절.
+  assert.equal(workers.catalog, undefined);
+  await assert.rejects(
+    team.request(main.id, 'delegate_tasks', {
+      tasks: [
+        { provider: 'gpt', instruction: 'Valid task', model: 'gpt-6-astra', thinkingLevel: 'medium' },
+        { provider: 'gemini', instruction: 'Blocked minimal task', model: 'gemini-3.5-flash', thinkingLevel: 'minimal' },
+      ],
+    }),
+    { status: 422, code: 'TASK_REJECTED', message: /low 이상.*routing\.agyFirst/ },
+  );
+  assert.equal(store.state.workers.filter(w => w.role !== 'main').length, 0, 'mixed batch must create zero workers on rejection');
+  assert.equal(store.state.tasks.length, 0, 'mixed batch must create zero tasks on rejection');
+
+  // 2) workerDefault가 minimal을 지정한 경우에도 422 거절.
+  team.workerDefault = () => ({ connection: 'gemini', model: 'gemini-3.5-flash', thinkingLevel: 'minimal' });
+  await assert.rejects(
+    team.request(main.id, 'delegate_tasks', { tasks: [{ provider: 'gemini', instruction: 'Default minimal' }] }),
+    { status: 422, code: 'TASK_REJECTED', message: /유료 Vertex\/Google 폴백 차단/ },
+  );
+  assert.equal(store.state.workers.filter(w => w.role !== 'main').length, 0);
+  team.workerDefault = () => null;
+
+  // 3) 기존에 minimal로 생성돼 있던 워커를 workerId로 재사용(thinkingLevel 생략)해도 422 거절.
+  const existingMinimal = await workers.create({ projectId: 'p1', provider: 'gemini', model: 'gemini-3.5-flash', thinkingLevel: 'minimal' });
+  await assert.rejects(
+    team.request(main.id, 'delegate_tasks', { tasks: [{ provider: 'gemini', workerId: existingMinimal.id, instruction: 'Reuse minimal worker' }] }),
+    { status: 422, code: 'TASK_REJECTED', message: /유료 Vertex\/Google 폴백 차단/ },
+  );
+  assert.equal(store.state.tasks.length, 0);
+
+  // 4) agyFirst 비활성(false)이면 같은 minimal 요청을 정상 허용.
+  agyFirstFlag = false;
+  const allowed = team.request(main.id, 'delegate_tasks', { tasks: [{ provider: 'gemini', model: 'gemini-3.5-flash', thinkingLevel: 'minimal', instruction: 'Allowed when agyFirst off' }] });
+  await until(() => workers.runs.length === 1);
+  assert.equal(workers.runs[0].id, existingMinimal.id);
+  workers.finish(workers.runs[0], 'ok');
+  const res = await allowed;
+  assert.equal(res.tasks[0].status, 'completed');
+  assert.equal(res.tasks[0].thinkingLevel, 'minimal');
+});

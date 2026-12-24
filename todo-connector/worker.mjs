@@ -7,12 +7,12 @@ const MIN_KEY_LENGTH = 32;
 const PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26'];
 // structuredContent는 2025-06-18부터다. 그 뒤 버전은 요청마다 MCP-Protocol-Version 헤더를 붙이고, 헤더가 없으면 2025-03-26으로 본다.
 const STRUCTURED_VERSIONS = new Set(['2025-11-25', '2025-06-18']);
-const SERVER_INFO = { name: 'ade-next-widget-todo', title: 'ADE Next 위젯 할 일', version: '1.0.0' };
-const INSTRUCTIONS = "사용자의 바탕화면 위젯(ADE Next)에 떠 있는 '오늘의 할 일'을 get_widget_todos로 읽는다. 사용자가 오늘 할 일, 우선순위, 확인이 필요한 것, 에이전트 작업 현황을 물으면 먼저 읽는다.";
+const SERVER_INFO = { name: 'ade-blue-widget-todo', title: 'ADE Blue 위젯 할 일', version: '1.0.0' };
+const INSTRUCTIONS = "사용자의 바탕화면 위젯(ADE Blue)에 떠 있는 '오늘의 할 일'을 get_widget_todos로 읽는다. 사용자가 오늘 할 일, 우선순위, 확인이 필요한 것, 에이전트 작업 현황을 물으면 먼저 읽는다.";
 const TOOL = {
   name: 'get_widget_todos',
   title: '위젯 할 일 읽기',
-  description: "사용자의 바탕화면 위젯(ADE Next)에 떠 있는 '오늘의 할 일'을 읽는다. '내가 할 일'(사용자가 직접 할 일)과 '에이전트가 이어갈 일' 두 구역이고, 사용자의 PC가 Claude Code·Pi·AGY 작업 기록으로 30분마다 다시 만들어 올린다. status는 next(다음 작업), decision(사용자 확인 필요), blocked(막힘), uncertain(검토 필요)이다. 결과에 할 일을 만든 시각과 올린 시각이 있다.",
+  description: "사용자의 바탕화면 위젯(ADE Blue)에 떠 있는 '오늘의 할 일'을 읽는다. '내가 할 일'(사용자가 직접 할 일)과 '에이전트가 이어갈 일' 두 구역이고, 사용자의 PC가 Claude Code·Pi·AGY 작업 기록으로 30분마다 다시 만들어 올린다. status는 next(다음 작업), decision(사용자 확인 필요), blocked(막힘), uncertain(검토 필요)이다. 결과에 할 일을 만든 시각과 올린 시각이 있다.",
   inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   annotations: { title: '위젯 할 일 읽기', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
 };

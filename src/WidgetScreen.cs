@@ -1,6 +1,6 @@
 using System.Runtime.InteropServices;
 
-namespace AdeNext;
+namespace AdeBlue;
 
 // 위젯을 둘 모니터와 그 배율. 고르는 규칙은 모니터 목록을 받는 함수라 장비 없이 검사한다.
 sealed record ScreenInfo(string DeviceName, bool Primary, Rectangle WorkArea, float Scale = 1);

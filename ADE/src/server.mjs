@@ -9,11 +9,12 @@ import {debugInventory,debugRecords,debugFile,debugBundle} from './debug-api.mjs
 import fs from 'node:fs';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {projectsConfig,runtimeDir,appRoot,port as configuredPort} from './config.mjs';
+import {projectsConfig,runtimeDir,appRoot,port as configuredPort,routing} from './config.mjs';
 import {loadEnvFile} from './env-file.mjs';
 import {Store,atomicJson} from './store.mjs';
 import {Library,resolveInside} from './library.mjs';
 import {Artifacts} from './artifacts.mjs';
+import {FileActions} from './file-actions.mjs';
 import {Workers} from './workers.mjs';
 import {Team} from './team.mjs';
 import {ExternalBridge} from './external-bridge.mjs';
@@ -21,13 +22,15 @@ import {Intake} from './intake.mjs';
 import {PiSurfaces} from './pi-surfaces.mjs';
 import {Sessions,conversationLibrary} from './threads.mjs';
 import {attachResumeWorkers,findSessionOccupant,validateResumeFile} from './pi-resume-guard.mjs';
+// Windows가 창 전환을 거부하면 창은 뒤에 남고 작업 표시줄 단추만 깜빡인다.
+const focusMessage=(surface,name)=>surface.focused===false?name+'을 앞으로 가져오지 못했습니다. 작업 표시줄에서 깜빡이는 창을 누르세요.':name+'을 앞으로 가져왔습니다.';
 export const sanitizeSurfaceLabel=text=>[...String(text||'').replace(/[\x00-\x1f";`]/g,' ').replace(/\s+/g,' ').replace(/^[-\s]+/,'').trim()].slice(0,80).join('')||'Pi 이어가기';
 // 없앤 경로. 예전 화면이나 도구가 부르면 404가 아니라 410과 안내 문구를 돌려준다.
 const REMOVED_ROUTES=[/^\/api\/triad\//,/^\/api\/team\/main$/,/^\/api\/tasks\/[^/]+\/(message|replace|cancel)$/,/^\/api\/workers(\/[^/]+\/(run|cancel|capabilities))?$/,/^\/api\/(broadcast|message|tools)$/];
-export async function createApp({projects=projectsConfig,runtime=runtimeDir,port=configuredPort,resolveProjectIntent,surfaceOptions={}}={}){
+export async function createApp({projects=projectsConfig,runtime=runtimeDir,port=configuredPort,resolveProjectIntent,surfaceOptions={},fileActionOptions={}}={}){
  const debug=createDebugLogger({runtimeDir:runtime,component:'server'});debug.write('service.starting',{projects,runtime,node:process.version,platform:process.platform,arch:process.arch,version:'0.6.0',cwd:process.cwd()});
  const crash=(error,origin)=>debug.emergency('process.uncaught_exception',{error,origin},{level:'error'}),warning=error=>debug.write('process.warning',{error},{level:'warn'});process.on('uncaughtExceptionMonitor',crash);process.on('warning',warning);
- const store=new Store(runtime,{debug}),library=new Library(projects,store),artifacts=new Artifacts({library,store});await artifacts.initialize();artifacts.restore();const workers=new Workers({store,library,artifacts,runtimeDir:runtime});await workers.refresh();const team=new Team({store,workers,library});workers.team=team;const workSessions=new Sessions({store});const sessions=conversationLibrary(runtime,store.db,{onCopyMark:info=>store.event('copy_mark',info)});const externalBridge=new ExternalBridge({workers,store,library,team,resolveConversation:(key,ctx)=>sessions.findPiConversation(key,ctx)});const intake=new Intake({runtime,library,store,externalBridge,...(resolveProjectIntent?{resolve:resolveProjectIntent}:{})});const clients=new Set();const pendingResumes=new Set();let stopService;
+ const store=new Store(runtime,{debug}),library=new Library(projects,store),artifacts=new Artifacts({library,store});await artifacts.initialize();artifacts.restore();const fileActions=new FileActions({library,...fileActionOptions});const fileLaunchHits=[];const workers=new Workers({store,library,artifacts,runtimeDir:runtime});await workers.refresh();const team=new Team({store,workers,library,agyFirst:()=>routing.agyFirst});workers.team=team;const workSessions=new Sessions({store});const sessions=conversationLibrary(runtime,store.db,{onCopyMark:info=>store.event('copy_mark',info)});const externalBridge=new ExternalBridge({workers,store,library,team,resolveConversation:(key,ctx)=>sessions.findPiConversation(key,ctx)});const intake=new Intake({runtime,library,store,externalBridge,...(resolveProjectIntent?{resolve:resolveProjectIntent}:{})});const clients=new Set();const pendingResumes=new Set();let stopService;
  const surfaces=new PiSurfaces({runtime,appRoot,server:()=>`http://127.0.0.1:${server.address().port}`,...surfaceOptions});
  const noteConversation=e=>{const file=e.sessionFile||e.worker?.sessionFile;if(file)sessions.note(file);};store.on('event',noteConversation);
  const publicWorker=w=>({...w,output:(w.output||'').slice(-64000),outputChars:(w.output||'').length,outputTruncated:(w.output||'').length>64000});
@@ -115,7 +118,7 @@ export async function createApp({projects=projectsConfig,runtime=runtimeDir,port
       const activeSurfaceId=activeConn?(activeConn.surfaceId||'main'):(occupant.activeSurfaceId||occupant.surfaceId||'main');
       try{
        const focused=await surfaces.focus(activeSurfaceId);
-       return json(200,{action:'focused',surface:focused,projectId,conversationKey:target.key,freshSession:false,message:'이미 열려 있는 Pi 콘솔 창을 앞으로 가져왔습니다.'});
+       return json(200,{action:'focused',surface:focused,projectId,conversationKey:target.key,freshSession:false,message:focusMessage(focused,'이미 열려 있는 Pi 콘솔 창')});
       }catch{
        return json(409,{error:'다른 Pi 창에서 사용 중인 대화입니다. 해당 창에서 이어서 진행하세요.'});
       }
@@ -136,7 +139,7 @@ export async function createApp({projects=projectsConfig,runtime=runtimeDir,port
       if(existingLive){
        try{
         const focused=await surfaces.focus(existingLive.id);
-        return json(200,{action:'focused',surface:focused,projectId,conversationKey:target.key,freshSession:false,message:'이미 열려 있는 Pi 콘솔 창을 앞으로 가져왔습니다.'});
+        return json(200,{action:'focused',surface:focused,projectId,conversationKey:target.key,freshSession:false,message:focusMessage(focused,'이미 열려 있는 Pi 콘솔 창')});
        }catch{
         return json(409,{error:'이 작업을 여는 Pi 콘솔이 시작 중입니다. 잠시 후 다시 시도하세요.'});
        }
@@ -164,7 +167,7 @@ export async function createApp({projects=projectsConfig,runtime=runtimeDir,port
       if(idleFresh){
        try{
         const focused=await surfaces.focus(idleFresh.id);
-        return json(200,{action:'focused',surface:focused,projectId,conversationKey:null,freshSession:true,message:'이미 열려 있는 새 Pi 콘솔 창을 앞으로 가져왔습니다.'});
+        return json(200,{action:'focused',surface:focused,projectId,conversationKey:null,freshSession:true,message:focusMessage(focused,'이미 열려 있는 새 Pi 콘솔 창')});
        }catch{}
       }
      }
@@ -218,16 +221,40 @@ export async function createApp({projects=projectsConfig,runtime=runtimeDir,port
     return json(200,url.searchParams.has('limit')?page:page.events);
    }
    if(req.method==='GET'&&route==='/api/requests')return json(200,workers.requests(url.searchParams.get('workerId'),{summary:url.searchParams.get('summary')==='1',id:url.searchParams.get('id')??undefined}));
-   if(req.method==='GET'&&route==='/api/files'){return json(200,library.files(url.searchParams.get('projectId'),url.searchParams.get('path')||''));}
+   if(req.method==='GET'&&route==='/api/files'){const pid=url.searchParams.get('projectId');return json(200,fileActions.annotateFileEntries(pid,library.files(pid,url.searchParams.get('path')||'')));}
    if(req.method==='POST'&&route==='/api/projects')return json(201,library.add(body));
    if(req.method==='POST'&&route==='/api/providers/refresh')return json(200,await workers.refresh());
    if(req.method==='POST'&&route==='/api/service/stop'){if((await surfaces.list()).some(s=>s.alive||s.status==='launching'))return json(409,{error:'열려 있거나 시작 중인 Pi 창이 있습니다. 입력과 작업을 보존하려면 먼저 해당 Pi 창을 종료하세요.'});if(intake.busy||store.state.workers.some(w=>['starting','running','cancelling','waiting_tool'].includes(w.status))||workers.launching.size||externalBridge.connections.size||externalBridge.busy||store.state.tasks.some(t=>['queued','starting','running','intervening','cancelling'].includes(t.status)))return json(409,{error:'진행 중인 작업이 있습니다.'});json(200,{stopping:true});setImmediate(()=>void stopService());return;}
-   if(req.method==='POST'&&route==='/api/artifact/open'){const a='link' in body?artifacts.openLink(body.projectId,body.link,body.from):artifacts.open(body.projectId,body.path);if(!a)throw new Error('이 파일은 프리뷰로 열 수 없습니다.');return json(200,a);}
+   if(req.method==='POST'&&route.startsWith('/api/file/')){
+    const fetchSite=req.headers['sec-fetch-site'];
+    if(fetchSite&&!['same-origin','none'].includes(fetchSite))return json(403,{error:'다른 출처의 파일 요청은 허용되지 않습니다.'});
+    if(route==='/api/file/inspect')return json(200,fileActions.inspect(body));
+    if(route==='/api/file/reveal'||route==='/api/file/open-default'){
+     if(!req.headers.origin||(req.headers.origin!==origin&&req.headers.origin!=='http://localhost:'+server.address().port))return json(403,{error:'파일 열기 요청에는 동일 출처 Origin 헤더가 필요합니다.'});
+     const nowMs=Date.now();
+     while(fileLaunchHits.length&&nowMs-fileLaunchHits[0]>60_000)fileLaunchHits.shift();
+     const recent1s=fileLaunchHits.filter(t=>nowMs-t<1000).length;
+     if(recent1s>=2||fileLaunchHits.length>=10)return json(429,{error:'파일 열기 요청이 너무 빠릅니다. 잠시 후 다시 시도하세요.'});
+     fileLaunchHits.push(nowMs);
+     return json(200,route==='/api/file/reveal'?fileActions.reveal(body):fileActions.openDefault(body));
+    }
+    return json(404,{error:'Unknown file action route'});
+   }
+   if(req.method==='POST'&&route==='/api/artifact/open'){
+    let opened=null,openErr=null;
+    try{opened='link' in body?artifacts.openLink(body.projectId,body.link,body.from):artifacts.open(body.projectId,body.path);}
+    catch(err){openErr=err;}
+    if(!opened){
+     const info=fileActions.inspect(body);
+     return json(422,{error:openErr?.message||info.reason||'이 파일은 프리뷰로 열 수 없습니다.',code:info.code,inspect:info});
+    }
+    return json(200,opened);
+   }
    const a=route.match(/^\/api\/artifacts\/([a-f0-9]{24})$/);if(a&&req.method==='GET'){const {file}=artifacts.get(a[1]);res.writeHead(200,{'content-type':'text/plain; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff'});fs.createReadStream(file).on('error',()=>res.destroy()).pipe(res);return;}
    if(route.startsWith('/api/'))return json(404,{error:'Unknown API route'});
    if(req.method!=='GET')return json(405,{error:'Method not allowed'});
    const publicRoot=path.join(appRoot,'public'),file=resolveInside(publicRoot,route==='/'?'index.html':'.'+route);if(!fs.existsSync(file)||!fs.statSync(file).isFile())return json(404,{error:'Not found'});const types={'.html':'text/html','.js':'text/javascript','.css':'text/css','.svg':'image/svg+xml'};res.writeHead(200,{'content-type':(types[path.extname(file)]||'text/plain')+'; charset=utf-8','cache-control':'no-store','referrer-policy':'no-referrer','x-content-type-options':'nosniff'});fs.createReadStream(file).pipe(res);
-  }catch(e){debug.write('http.error',{method:req.method,url:req.url,error:e},{level:'error',context});if(!res.headersSent)json(e.status||400,{error:e.message});else res.end();}
+  }catch(e){debug.write('http.error',{method:req.method,url:req.url,error:e},{level:'error',context});if(!res.headersSent)json(e.status||400,{error:e.message,...(e.code?{code:e.code}:{}),...(e.inspect?{inspect:e.inspect}:{})});else res.end();}
  });});
  server.on('clientError',(error,socket)=>{debug.write('http.client_error',{error},{level:'warn'});socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');});
  await listenOnSafePort(server,port,'127.0.0.1');const heartbeat=setInterval(()=>{for(const res of clients)monitorWrite(res,': heartbeat\n\n');},15000);heartbeat.unref();
@@ -235,7 +262,7 @@ export async function createApp({projects=projectsConfig,runtime=runtimeDir,port
  atomicJson(path.join(runtime,'server-process.json'),{pid:process.pid,root:appRoot,startedAt:new Date(performance.timeOrigin).toISOString(),url:'http://127.0.0.1:'+server.address().port});
  debug.write('service.ready',{port:server.address().port,projects:store.state.projects.length,workers:store.state.workers.length});
  const metrics=setInterval(()=>debug.write('service.metrics',{uptimeSeconds:process.uptime(),memory:process.memoryUsage(),cpu:process.cpuUsage(),workers:store.state.workers.map(({id,status,runId})=>({id,status,runId})),launching:workers.launching.size,piConnections:externalBridge.connections.size,monitorClients:clients.size,bridge:externalBridge.stats?.(),logPending:debug.status().pending,logPendingBytes:debug.status().pendingBytes}),30000);metrics.unref();
- const app={server,debug,store,library,workers,team,sessions:workSessions,artifacts,externalBridge,intake,url:'http://127.0.0.1:'+server.address().port,async close(){debug.write('service.stopping',{});clearInterval(metrics);await intake.close();workSessions.close();team.close();await externalBridge.close();clearInterval(heartbeat);store.off('event',eventListener);store.off('event',noteConversation);for(const res of clients)res.end();await workers.close();artifacts.close();server.closeAllConnections();await new Promise(r=>server.close(r));store.save();store.close();debug.write('service.stopped',{});await debug.close();process.off('uncaughtExceptionMonitor',crash);process.off('warning',warning);}};stopService=()=>app.close();return app;
+ const app={server,debug,store,library,workers,team,sessions:workSessions,artifacts,fileActions,externalBridge,intake,url:'http://127.0.0.1:'+server.address().port,async close(){debug.write('service.stopping',{});clearInterval(metrics);await intake.close();workSessions.close();team.close();await externalBridge.close();clearInterval(heartbeat);store.off('event',eventListener);store.off('event',noteConversation);for(const res of clients)res.end();await workers.close();artifacts.close();server.closeAllConnections();await new Promise(r=>server.close(r));store.save();store.close();debug.write('service.stopped',{});await debug.close();process.off('uncaughtExceptionMonitor',crash);process.off('warning',warning);}};stopService=()=>app.close();return app;
 }
 if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){
  const envFile=loadEnvFile();const app=await createApp();app.debug.write('service.env-file',{files:envFile.files,names:envFile.loaded});console.log('ADE_URL='+app.url);let closing=false;const stop=async()=>{if(closing)return;closing=true;await app.close();process.exit(0);};process.on('SIGINT',stop);process.on('SIGTERM',stop);

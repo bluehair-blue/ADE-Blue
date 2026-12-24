@@ -17,9 +17,10 @@ const EFFORTS=['low','medium','high','xhigh','max'];
 export const claudeEffort=thinking=>EFFORTS.includes(thinking)?thinking:'low';
 
 // .env에서 읽은 API 키·주소나 다른 백엔드 전환 값이 남아 있으면 CLI가 구독 로그인 대신 그쪽 요금으로 돈다. Windows의 변수 이름은 대소문자를 가리지 않는다.
-const WITHHELD=/^(?:ANTHROPIC_|CLAUDECODE$|CLAUDE_CODE_USE_(?:BEDROCK|VERTEX|FOUNDRY)$)/i;
+// DISABLE_AUTOUPDATER=1: 비대화·백그라운드 호출이 자동 업데이트 서브프로세스를 띄우는 것을 예방한다.
+const WITHHELD=/^(?:ANTHROPIC_|CLAUDECODE$|CLAUDE_CODE_USE_(?:BEDROCK|VERTEX|FOUNDRY)$|DISABLE_AUTOUPDATER$)/i;
 export function claudeSubscriptionEnvironment(base=process.env){
- return {...Object.fromEntries(Object.entries(base).filter(([name])=>!WITHHELD.test(name))),CLAUDE_CODE_DISABLE_AUTO_MEMORY:'1',ENABLE_CLAUDEAI_MCP_SERVERS:'false'};
+ return {...Object.fromEntries(Object.entries(base).filter(([name])=>!WITHHELD.test(name))),CLAUDE_CODE_DISABLE_AUTO_MEMORY:'1',ENABLE_CLAUDEAI_MCP_SERVERS:'false',DISABLE_AUTOUPDATER:'1'};
 }
 
 export function claudeTurnArgs({model,thinking,systemPrompt}){

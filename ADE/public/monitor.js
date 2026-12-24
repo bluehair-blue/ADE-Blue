@@ -1,5 +1,6 @@
 // 2열 관제 화면 본체: 단일 상태, SSE 반영, 단일 AbortController 상세 조회, 주소(project/session/tab) 동기화.
-import { toggleTheme } from './ui-theme.js';
+import { toggleTheme, resetThemeToSystem } from './ui-theme.js';
+import { createNoticeController } from './ui-notice.js';
 import { setIcon } from './monitor-icons.js';
 import { captureDrag, patchHTML } from './ui-interaction.js';
 import { monitorEvents } from './monitor-events.js';
@@ -7,6 +8,7 @@ import { installClientDebug, api } from './client-debug.js';
 import { toolActivityLine } from './monitor-data.js';
 import { createThreadList, isThreadRunning, isThreadFailed, isThreadUncopied, isThreadCopyDone } from './thread-list.js';
 import { createThreadReader } from './thread-reader.js';
+import { createFileMenu } from './file-menu.js';
 
 const clientDebug = installClientDebug();
 const $ = s => document.querySelector(s);
@@ -15,11 +17,11 @@ const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': 
 const live = new Set(['running', 'waiting']);
 const validTabs = new Set(['response', 'tools', 'artifacts', 'conversation']);
 
-setIcon($('#theme-toggle'), 'theme', '화면 테마 변경');
 setIcon($('#settings-open'), 'settings', '설정');
 
 const initialParams = new URLSearchParams(location.search);
 const initialSession = initialParams.get('session') || null;
+const initialFresh = initialParams.get('fresh') === '1';
 const initialTab = validTabs.has(initialParams.get('tab')) ? initialParams.get('tab') : 'response';
 
 const state = {
@@ -60,6 +62,8 @@ let connectionOpened = false;
 let detailController = null;
 let detailInFlight = false;
 let detailStale = false;
+// 지시가 없는 이전 대화라서 화면이 대신 연 '대화' 탭인지. 사용자가 고른 탭은 되돌리지 않는다.
+let tabFollowsConversation = false;
 let pendingDetailEvents = [];
 let threadsController = null;
 let listRefreshTimer = null;
@@ -70,74 +74,15 @@ let settleFirstOpen = () => {};
 const firstOpen = new Promise(resolve => { settleFirstOpen = resolve; });
 let searchTimer = null;
 let renderFrame = 0;
-let noticeTimer = null;
 let fileTicket = 0;
 const readSentIds = new Set();
 const reloadedParents = new Set();
 
 clientDebug.context(() => ({ surface: 'monitor', projectId: state.projectId, threadId: state.selectedId }));
 
-function hideNotice() {
-  const el = $('#notice');
-  if (!el) return;
-  clearTimeout(noticeTimer);
-  noticeTimer = null;
-  el.hidden = true;
-}
-
-function notice(message, isError = false) {
-  const el = $('#notice');
-  el.replaceChildren();
-  clearTimeout(noticeTimer);
-  if (message && typeof message === 'object') {
-    const kind = message.kind === 'error' ? 'error' : message.kind === 'ok' ? 'ok' : 'info';
-    el.className = kind === 'info' ? '' : kind;
-    el.setAttribute('role', kind === 'error' ? 'alert' : 'status');
-
-    const icon = document.createElement('span');
-    icon.className = 'notice-icon';
-    icon.setAttribute('aria-hidden', 'true');
-    icon.textContent = kind === 'error' ? '!' : kind === 'ok' ? '✓' : 'i';
-
-    const body = document.createElement('div');
-    body.className = 'notice-body';
-
-    const head = document.createElement('div');
-    head.className = 'notice-head';
-    const title = document.createElement('span');
-    title.className = 'notice-title';
-    title.textContent = String(message.title ?? '');
-    head.append(title);
-    if (message.code) {
-      const code = document.createElement('code');
-      code.className = 'notice-code';
-      code.textContent = String(message.code);
-      head.append(code);
-    }
-    body.append(head);
-
-    if (message.hint) {
-      const hint = document.createElement('span');
-      hint.className = 'notice-hint';
-      hint.textContent = String(message.hint);
-      body.append(hint);
-    }
-
-    el.append(icon, body);
-    el.hidden = false;
-    const duration = Number(message.duration) || (kind === 'error' ? 6000 : 2400);
-    noticeTimer = setTimeout(hideNotice, duration);
-    return;
-  }
-
-  el.className = isError ? 'error' : '';
-  el.setAttribute('role', isError ? 'alert' : 'status');
-  el.textContent = String(message ?? '');
-  el.hidden = false;
-  noticeTimer = setTimeout(hideNotice, 6000);
-}
-
-$('#notice')?.addEventListener('click', hideNotice);
+const noticeCtrl = createNoticeController($('#notice'));
+const hideNotice = () => noticeCtrl.hide();
+const notice = (message, isError = false) => noticeCtrl.show(message, isError);
 
 async function getJson(url, signal) {
   const res = await api(url, { method: 'GET', ...(signal ? { signal } : {}) });
@@ -153,7 +98,13 @@ async function postJson(url, payload) {
     body: JSON.stringify(payload ?? {}),
   });
   const body = await res.json().catch(() => ({}));
-  if (!res.ok) throw Object.assign(new Error(body.error || `요청 실패 (${res.status})`), { status: res.status });
+  if (!res.ok) {
+    throw Object.assign(new Error(body.error || `요청 실패 (${res.status})`), {
+      status: res.status,
+      ...(body.code ? { code: body.code } : {}),
+      ...(body.inspect ? { inspect: body.inspect } : {}),
+    });
+  }
   return body;
 }
 
@@ -168,6 +119,7 @@ function syncUrl({ push = false } = {}) {
   else url.searchParams.delete('project');
 
   const sessionValue = state.requestedKey || state.selectedId;
+  if (sessionValue) url.searchParams.delete('fresh');
   if (sessionValue && (push || url.searchParams.has('session') || innerWidth < 720 && document.body.dataset.mobile === 'reader')) {
     url.searchParams.set('session', sessionValue);
   } else if (!sessionValue) {
@@ -196,6 +148,8 @@ async function openFileOnServer(target) {
 
 const openArtifactOnServer = (projectId, filePath) => openFileOnServer({ projectId, path: filePath });
 
+let fileMenu = null;
+
 // 파일 보기를 닫고 보던 지시로 돌아간다. 그사이 놓친 것이 있으면 지시를 다시 읽는다.
 function closeFileView() {
   if (!reader.isShowingStandaloneFile() || !state.selectedId) return;
@@ -208,7 +162,12 @@ async function resumeInPi(payload, buttonEl) {
   if (buttonEl) buttonEl.disabled = true;
   try {
     const result = await postJson('/api/pi/resume', payload);
-    notice(result.message || (result.action === 'focused' ? '이미 열려 있는 Pi 콘솔 창을 앞으로 가져왔습니다.' : '새 Pi 콘솔에서 작업을 이어갑니다.'));
+    const behind = result.surface?.focused === false;
+    notice({
+      kind: behind ? 'info' : 'ok',
+      title: result.message || (result.action === 'focused' ? '이미 열려 있는 Pi 콘솔 창을 앞으로 가져왔습니다.' : '새 Pi 콘솔에서 작업을 이어갑니다.'),
+      duration: behind ? 6000 : 3600,
+    });
   } catch (err) {
     notice(err.message, true);
   } finally {
@@ -245,7 +204,9 @@ const reader = createThreadReader({
   },
   onSelectTab(tab) {
     if (!validTabs.has(tab)) return;
+    fileMenu?.close();
     state.tab = tab;
+    tabFollowsConversation = false;
     syncUrl({ push: false });
     renderAll();
   },
@@ -256,8 +217,50 @@ const reader = createThreadReader({
   },
   onOpenArtifact: openArtifactOnServer,
   onOpenFileLink: openFileOnServer,
+  onFileFallback: opts => fileMenu?.openFallback(opts),
+  onOpenFileMenu: opts => void fileMenu?.openContextMenu(opts),
   onCloseFile: closeFileView,
   onResumeSession: target => void resumeInPi(target, $('#session-resume')),
+  onNotice: notice,
+});
+
+fileMenu = createFileMenu({
+  menuEl: $('#file-menu'),
+  inspectFile: target => postJson('/api/file/inspect', target),
+  revealFile: target => postJson('/api/file/reveal', target),
+  openDefaultFile: target => postJson('/api/file/open-default', target),
+  async openPreview(target) {
+    try {
+      const opened = await openFileOnServer(target);
+      if (!opened?.id) throw new Error('이 파일은 미리보기로 열 수 없습니다.');
+      if (matchMedia('(min-width: 1600px)').matches) await reader.pinArtifact(opened, state);
+      else {
+        if (innerWidth < 720) document.body.dataset.mobile = 'reader';
+        reader.showStandaloneFile(opened, state);
+      }
+    } catch (err) {
+      if (err?.inspect) fileMenu.openFallback({ inspect: err.inspect, target });
+      else notice(err.message, true);
+    }
+  },
+  async pinPreview(target) {
+    try {
+      const opened = await openFileOnServer(target);
+      if (!opened?.id) throw new Error('이 파일은 미리보기로 열 수 없습니다.');
+      await reader.pinArtifact(opened, state);
+    } catch (err) {
+      notice(err.message, true);
+    }
+  },
+  browseDirectory(projectId, relPath) {
+    if (!projectId) return;
+    state.mode = 'files';
+    state.fileState.browseProjectId = projectId;
+    state.fileState.filePath = relPath || '';
+    if (innerWidth < 720) delete document.body.dataset.mobile;
+    renderAll();
+    void loadFiles();
+  },
   onNotice: notice,
 });
 
@@ -294,16 +297,19 @@ const listView = createThreadList({
     state.fileState.filePath = nextPath || '';
     void loadFiles();
   },
-  async onOpenFile(projId, relPath) {
+  async onOpenFile(projId, relPath, anchorEl) {
+    const target = { projectId: projId, path: relPath };
     try {
       const opened = await openArtifactOnServer(projId, relPath);
       if (!opened?.id) throw new Error('이 파일은 미리보기로 열 수 없습니다.');
       if (innerWidth < 720) document.body.dataset.mobile = 'reader';
       reader.showStandaloneFile(opened, state);
     } catch (err) {
-      notice(err.message, true);
+      if (err?.inspect) fileMenu?.openFallback({ inspect: err.inspect, target, anchorEl });
+      else notice(err.message, true);
     }
   },
+  onOpenFileMenu: opts => void fileMenu?.openContextMenu(opts),
 });
 
 function listContext() {
@@ -342,11 +348,17 @@ function renderHeader() {
   const resumeBtn = $('#project-resume');
   const label = proj ? proj.name : '모든 프로젝트';
   if (nameEl.textContent !== label) nameEl.textContent = label;
-  pickerEl.title = proj?.path || state.libraryRoot || '모든 프로젝트의 지시를 함께 봅니다';
-  nameEl.title = proj?.path || '';
+  const pickerTitle = proj?.path || state.libraryRoot || '모든 프로젝트의 지시를 함께 봅니다';
+  if (pickerEl.title !== pickerTitle) pickerEl.title = pickerTitle;
+  const nameTitle = proj?.path || '';
+  if (nameEl.title !== nameTitle) nameEl.title = nameTitle;
   if (resumeBtn) {
-    resumeBtn.hidden = !proj;
-    if (proj) resumeBtn.title = `${proj.name}의 최근 작업을 새 Pi 콘솔에서 이어가기`;
+    const hideResume = !proj;
+    if (resumeBtn.hidden !== hideResume) resumeBtn.hidden = hideResume;
+    if (proj) {
+      const resumeTitle = `${proj.name}의 최근 작업을 새 Pi 콘솔에서 이어가기`;
+      if (resumeBtn.title !== resumeTitle) resumeBtn.title = resumeTitle;
+    }
   }
   renderProjectMenu();
 }
@@ -397,27 +409,36 @@ function renderSettings() {
   }).join(''));
 }
 
-function renderAll() {
-  renderFrame = 0;
+function renderAll({ syncReader = true } = {}) {
+  if (renderFrame) {
+    cancelAnimationFrame(renderFrame);
+    renderFrame = 0;
+  }
   renderHeader();
-  $('#filter-chips').hidden = state.mode === 'files';
+  const isFiles = state.mode === 'files';
+  const filterChips = $('#filter-chips');
+  const fileHeading = $('#file-heading');
+  if (filterChips.hidden !== isFiles) filterChips.hidden = isFiles;
+  if (fileHeading.hidden === isFiles) fileHeading.hidden = !isFiles;
   for (const btn of $$('[data-mode]')) {
     const active = btn.dataset.mode === state.mode;
     btn.classList.toggle('active', active);
-    btn.setAttribute('aria-selected', String(active));
+    const nextSelected = String(active);
+    if (btn.getAttribute('aria-selected') !== nextSelected) btn.setAttribute('aria-selected', nextSelected);
   }
   for (const btn of $$('[data-filter]')) {
     const active = btn.dataset.filter === state.filter;
     btn.classList.toggle('active', active);
-    btn.setAttribute('aria-pressed', String(active));
+    const nextPressed = String(active);
+    if (btn.getAttribute('aria-pressed') !== nextPressed) btn.setAttribute('aria-pressed', nextPressed);
   }
   listView.render(listContext());
-  reader.sync(state);
+  if (syncReader) reader.sync(state);
 }
 
 function scheduleRender() {
   if (renderFrame) return;
-  renderFrame = requestAnimationFrame(renderAll);
+  renderFrame = requestAnimationFrame(() => renderAll());
 }
 
 function markThreadRead(threadId, { forcePost = false } = {}) {
@@ -476,6 +497,7 @@ function applyEventToReader(event) {
 
 async function selectThread(targetKey, { manual = false, participantId = null, pushUrl = manual } = {}) {
   if (!targetKey) return;
+  fileMenu?.close();
   detailController?.abort();
   const controller = detailController = new AbortController();
   detailStale = false;
@@ -533,6 +555,7 @@ async function selectThread(targetKey, { manual = false, participantId = null, p
 
     if (detail.thread?.kind === 'conversation' && !participants.length && !initialParams.has('tab') && state.tab === 'response' && (detail.messages || []).length) {
       state.tab = 'conversation';
+      tabFollowsConversation = true;
     }
 
     if (manual) markThreadRead(resolvedId);
@@ -542,13 +565,16 @@ async function selectThread(targetKey, { manual = false, participantId = null, p
     const buffered = pendingDetailEvents;
     pendingDetailEvents = [];
     const snapSeq = typeof detail.seq === 'number' ? detail.seq : null;
+    let appliedBuffered = false;
     for (const ev of buffered) {
       if (snapSeq === null || (typeof ev.seq === 'number' && ev.seq > snapSeq)) {
         applyEventToReader(ev);
+        appliedBuffered = true;
       }
     }
-    reader.flush();
-    renderAll();
+    if (appliedBuffered) reader.flush();
+    // setDetail이 방금 reader를 그렸으므로 대기 이벤트가 없었으면 중복 동기화·강제 레이아웃을 생략한다.
+    renderAll({ syncReader: appliedBuffered });
   } catch (err) {
     if (controller === detailController) {
       detailInFlight = false;
@@ -885,7 +911,17 @@ function applySessionEvent(event) {
   }
   reader.syncParticipantSession(s, event.seq);
 
-  if (!state.selectedId && innerWidth >= 720 && (!state.projectId || s.projectId === state.projectId)) {
+  if (s.conversationId && state.selectedId === s.conversationId) {
+    // 보던 대화 행이 이 지시 행으로 바뀌었다(목록에서 필터로 빠진 경우 포함). 따라가지 않으면 옛 본문에 머문다.
+    if (tabFollowsConversation && state.tab === 'conversation') state.tab = 'response';
+    tabFollowsConversation = false;
+    if (reader.isShowingStandaloneFile()) {
+      state.selectedId = s.id;
+      detailStale = true;
+    } else {
+      void selectThread(s.id, { manual: false, pushUrl: false });
+    }
+  } else if (!state.selectedId && innerWidth >= 720 && (!state.projectId || s.projectId === state.projectId)) {
     void selectThread(s.id, { manual: false, pushUrl: false });
   }
   scheduleRender();
@@ -1088,7 +1124,8 @@ $('#project-options').onclick = async event => {
     await loadThreads({ reset: true });
     if (state.mode === 'files') await loadFiles();
   } catch (err) {
-    notice(err.message, true);
+    // 다음 전환이 앞지른 읽기는 실패가 아니다.
+    if (err.name !== 'AbortError') notice(err.message, true);
   }
 };
 
@@ -1097,22 +1134,51 @@ document.addEventListener('click', event => {
     closeProjectMenu();
   }
 });
+// 마지막으로 상호작용한 열을 기억해 빠른 스크롤 단축키(Alt + ↓/↑/End/Home)의 대상을 결정한다.
+let activeScrollPane = 'reader';
+const updateScrollPane = event => {
+  if (event.target?.closest?.('.master-pane')) activeScrollPane = 'master';
+  else if (event.target?.closest?.('.session-reader')) activeScrollPane = 'reader';
+};
+document.addEventListener('pointerdown', updateScrollPane, { capture: true, passive: true });
+document.addEventListener('focusin', updateScrollPane, { capture: true });
+
+function activeScrollContainer() {
+  if (activeScrollPane === 'master') {
+    const el = state.mode === 'files' ? $('#file-pane') : $('#thread-list');
+    if (el && !el.hidden) return el;
+  }
+  return $('#reader-body');
+}
+
 document.addEventListener('keydown', event => {
+  if (event.isComposing) return;
   if (event.key === 'Escape') {
+    if (fileMenu?.isOpen()) {
+      fileMenu.close({ restoreFocus: true });
+      return;
+    }
     if (!projectMenu.hidden) closeProjectMenu();
     if (!$('#notice').hidden) hideNotice();
+    return;
   }
+  if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  if (!['ArrowDown', 'ArrowUp', 'End', 'Home'].includes(event.key)) return;
+  if (event.target?.closest?.('input,textarea,select,[contenteditable="true"]')) return;
+  if (document.querySelector('dialog[open]') || !projectMenu.hidden || fileMenu?.isOpen()) return;
+  const scroller = activeScrollContainer();
+  if (!scroller) return;
+  event.preventDefault();
+  const behavior = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
+  const step = Math.max(180, Math.round(scroller.clientHeight * 0.78));
+  if (event.key === 'ArrowDown') scroller.scrollBy({ top: step, behavior });
+  else if (event.key === 'ArrowUp') scroller.scrollBy({ top: -step, behavior });
+  else if (event.key === 'End') scroller.scrollTo({ top: scroller.scrollHeight, behavior });
+  else if (event.key === 'Home') scroller.scrollTo({ top: 0, behavior });
 });
 
-document.addEventListener('ade:copy', event => {
-  const info = event.detail;
-  if (!info) return;
-  if (info.ok) {
-    notice({
-      kind: 'ok',
-      title: info.okMessage || '클립보드에 복사되었습니다.',
-      duration: 2400,
-    });
+noticeCtrl.bindCopyEvents({
+  onSuccess(info) {
     const inActiveResponse = Boolean(info.button?.closest?.('#session-reader .run-output-stream'));
     const activeThreadId = reader.currentThreadId();
     const activeThread = activeThreadId ? state.threads.get(activeThreadId) : null;
@@ -1131,21 +1197,14 @@ document.addEventListener('ade:copy', event => {
           });
         });
     }
-  } else {
-    notice({
-      kind: 'error',
-      title: '클립보드 복사에 실패했습니다.',
-      code: info.code || 'CLIPBOARD_ERROR',
-      hint: info.message || '내용을 직접 선택해 Ctrl+C로 복사하세요.',
-      duration: 6000,
-    });
-  }
+  },
 });
 
 for (const btn of $$('[data-mode]')) {
   btn.onclick = () => {
     const nextMode = btn.dataset.mode;
     if (state.mode === nextMode) return;
+    fileMenu?.close();
     state.mode = nextMode;
     if (nextMode === 'files') {
       void loadFiles();
@@ -1193,7 +1252,7 @@ addEventListener('popstate', () => {
   state.tab = nextTab;
   if (nextProj !== state.projectId) {
     state.projectId = nextProj;
-    void loadThreads({ reset: true });
+    loadThreads({ reset: true }).catch(err => { if (err.name !== 'AbortError') notice(err.message, true); });
   }
   if (!nextSession && innerWidth < 720) {
     delete document.body.dataset.mobile;
@@ -1207,6 +1266,15 @@ addEventListener('popstate', () => {
     scheduleRender();
   }
 });
+
+// 스크롤 끊김 계측(임시). 위젯 창이나 ?perf=1이 아니면 파일을 요청하지도 않는다.
+if (Boolean(window.chrome?.webview) || initialParams.get('perf') === '1') {
+  import('./perf-probe.js').then(({ startPerfProbe }) => startPerfProbe({
+    bodyEl: $('#reader-body'),
+    record: clientDebug.record,
+    context: () => ({ live: isThreadRunning(state.threads.get(state.selectedId)), thread: state.selectedId }),
+  })).catch(error => clientDebug.record('perf_probe_failed', { error }, 'warn'));
+}
 
 // 왼쪽 탐색 열 드래그 리사이즈 (280~440px)
 $('#left-resize').onpointerdown = event => {
@@ -1227,11 +1295,15 @@ $('#settings-open').onclick = async () => {
   try { await refreshState(); } catch (err) { notice(err.message, true); }
 };
 $('#settings-close').onclick = () => $('#settings').close();
+$('#theme-system').onclick = () => {
+  const mode = resetThemeToSystem();
+  notice({ kind: 'ok', title: mode === 'host' ? '시스템 테마를 따르도록 요청했습니다.' : '화면 테마를 시스템 설정에 맞추었습니다.' });
+};
 $('#state-refresh').onclick = async () => {
   try {
     await postJson('/api/providers/refresh', {});
     await refreshState();
-    notice('공급자 연결 상태를 새로고침했습니다.');
+    notice({ kind: 'ok', title: '공급자 연결 상태를 새로고침했습니다.' });
   } catch (err) {
     notice(err.message, true);
   }
@@ -1249,12 +1321,26 @@ $('#project-form').onsubmit = async event => {
   event.preventDefault();
   const errEl = $('#project-error');
   errEl.hidden = true;
+  let created;
   try {
-    const created = await postJson('/api/projects', {
+    created = await postJson('/api/projects', {
       name: $('#new-project-name').value.trim(),
       relative: $('#new-project-path').value.trim(),
     });
-    $('#project-dialog').close();
+  } catch (err) {
+    errEl.textContent = err.message;
+    errEl.hidden = false;
+    return;
+  }
+  const createdName = created?.project?.name || created?.name || $('#new-project-name').value.trim();
+  $('#project-dialog').close();
+  notice({
+    kind: 'ok',
+    title: '프로젝트를 추가했습니다.',
+    ...(createdName ? { hint: createdName } : {}),
+    duration: 2800,
+  });
+  try {
     await refreshState();
     const id = created?.project?.id || created?.id;
     if (id) {
@@ -1263,8 +1349,7 @@ $('#project-form').onsubmit = async event => {
       await loadThreads({ reset: true });
     }
   } catch (err) {
-    errEl.textContent = err.message;
-    errEl.hidden = false;
+    if (err.name !== 'AbortError') notice(err.message, true);
   }
 };
 
@@ -1280,6 +1365,7 @@ addEventListener('pagehide', () => {
   detailController?.abort();
   threadsController?.abort();
   reader.dispose();
+  fileMenu?.dispose();
   source?.close();
 });
 addEventListener('pageshow', event => {
@@ -1302,7 +1388,7 @@ async function init() {
 
   if (initialSession) {
     await selectThread(initialSession, { manual: false, pushUrl: false });
-  } else if (innerWidth >= 720 && state.threads.size > 0) {
+  } else if (!initialFresh && innerWidth >= 720 && state.threads.size > 0) {
     const first = [...state.threads.values()]
       .filter(t => !state.projectId || t.projectId === state.projectId)
       .sort((a, b) => Date.parse(b.startedAt || 0) - Date.parse(a.startedAt || 0))[0];

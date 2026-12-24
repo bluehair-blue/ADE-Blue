@@ -7,7 +7,7 @@ import {EventEmitter} from 'node:events';
 import {PassThrough} from 'node:stream';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
-import {agyModelId,agyQuotaGroup,agyEnvironment,clearStaleAgyAuthState,agyExecutable,readAgyResult,runAgyTurn,tryAgyFirst,agyBlockedUntil,agyFallbackLabel,AGY_RETRY_MS,AGY_RECHECK_MS,AGY_USAGE_TTL_MS,parseAgyUsage,probeAgyUsage,recordAgyUsage,readAgyWeeklyQuota,agyWeeklyReserveBlock,agyFiveHourExhaustedBlock,refreshAgyUsageInBackground,agy3pModelId,agy3pReviewModelId,isAgy3pModel,tryAgy3pFirst,tryAgy3pReview,agy3pUsageGate,ensureAgyUsage,agyFailureHead,AGY_3P_FIVE_HOUR_FLOOR,AGY_USAGE_WAIT_MS} from '../src/agy-cli.mjs';
+import {agyModelId,agyPaidFallbackBlocked,agyFallbackBlockedLabel,agyFallbackBlockedError,agyQuotaGroup,agyEnvironment,clearStaleAgyAuthState,agyExecutable,readAgyResult,runAgyTurn,tryAgyFirst,agyBlockedUntil,agyFallbackLabel,AGY_RETRY_MS,AGY_RECHECK_MS,AGY_USAGE_TTL_MS,parseAgyUsage,probeAgyUsage,recordAgyUsage,readAgyWeeklyQuota,agyWeeklyReserveBlock,agyFiveHourExhaustedBlock,refreshAgyUsageInBackground,agy3pModelId,agy3pReviewModelId,isAgy3pModel,tryAgy3pFirst,tryAgy3pReview,agy3pUsageGate,ensureAgyUsage,agyFailureHead,AGY_3P_FIVE_HOUR_FLOOR,AGY_USAGE_WAIT_MS} from '../src/agy-cli.mjs';
 import {withSyncFileLock} from '../src/file-lock.mjs';
 import {buildAgyUsageReceipt,readAgyUsageToFile,EXIT_OK,EXIT_ERROR,EXIT_NEEDS_LOGIN,EXIT_MISSING} from '../../cli-usage/read-agy.mjs';
 
@@ -41,9 +41,24 @@ test('only Gemini models at the four levels AGY sells become an AGY model id',()
  for(const [model,thinking] of [['claude-fable-5-2','high'],['gemini-4-neon','off'],['gemini-4-neon','minimal'],['gemini-4-neon','max'],[undefined,'high'],['gemini-4-neon',undefined]])assert.equal(agyModelId(model,thinking),null,`${model} ${thinking}`);
 });
 
+test('Gemini Helium goes to AGY from low to xhigh in the Gemini quota group, and its minimal is stopped before paid Vertex or Google',async t=>{
+ for(const thinking of ['low','medium','high','xhigh']){
+  assert.equal(agyModelId('gemini-helium',thinking),`gemini-helium-${thinking}`);
+  for(const provider of ['google-vertex','google'])assert.equal(agyPaidFallbackBlocked({enabled:true,provider,model:'gemini-helium',thinking}),false,`${provider} ${thinking}`);
+ }
+ assert.equal(agyModelId('gemini-helium','minimal'),null);assert.equal(agyQuotaGroup('gemini-helium-high'),'gemini');
+ const runtimeDir=tempDir(t),models=[],run=async input=>{models.push(input.model);return {status:'ok',text:'답',usage};};
+ const base={enabled:true,exe:'agy.exe',runtimeDir,provider:'google-vertex',model:'gemini-helium',prompt:'p',run};
+ const answered=await tryAgyFirst({...base,thinking:'high'});
+ assert.deepEqual([answered.status,answered.model],['ok','gemini-helium-high']);
+ const blocked=await tryAgyFirst({...base,thinking:'minimal'});
+ assert.deepEqual([blocked.status,blocked.model,blocked.thinking],['blocked','gemini-helium','minimal']);
+ assert.deepEqual(models,['gemini-helium-high']);
+});
+
 test('the AGY process does not inherit Google credentials, AGY_ACP_* overrides, or other providers\' keys',()=>{
- const kept=agyEnvironment({GOOGLE_APPLICATION_CREDENTIALS:'key.json',GOOGLE_CLOUD_PROJECT:'p',google_cloud_location:'global',CLOUDSDK_CONFIG:'c',GEMINI_API_KEY:'k',ANTHROPIC_API_KEY:'a',ANTHROPIC_WORKSPACE_ID:'w',OPENAI_API_KEY:'o',AGY_ACP_AUTH_METHOD:'gemini-api-key',agy_acp_storage:'file',ADE_AGY_ACP:'1',PATH:'bin',USERPROFILE:'home',GEMINI_PROMPT_PRIMARYWORKFLOWS:'x'});
- assert.deepEqual(kept,{ADE_AGY_ACP:'1',PATH:'bin',USERPROFILE:'home',GEMINI_PROMPT_PRIMARYWORKFLOWS:'x'});
+ const kept=agyEnvironment({GOOGLE_APPLICATION_CREDENTIALS:'key.json',GOOGLE_CLOUD_PROJECT:'p',google_cloud_location:'global',CLOUDSDK_CONFIG:'c',GEMINI_API_KEY:'k',ANTHROPIC_API_KEY:'a',ANTHROPIC_WORKSPACE_ID:'w',OPENAI_API_KEY:'o',AGY_ACP_AUTH_METHOD:'gemini-api-key',agy_acp_storage:'file',agy_cli_disable_auto_update:'false',ADE_AGY_ACP:'1',PATH:'bin',USERPROFILE:'home',GEMINI_PROMPT_PRIMARYWORKFLOWS:'x'});
+ assert.deepEqual(kept,{ADE_AGY_ACP:'1',PATH:'bin',USERPROFILE:'home',GEMINI_PROMPT_PRIMARYWORKFLOWS:'x',AGY_CLI_DISABLE_AUTO_UPDATE:'true'});
 });
 
 test('clearStaleAgyAuthState backs up stale key/platform ACP auth overrides and preserves other auth states',t=>{
@@ -124,7 +139,7 @@ test('a material-only turn runs in an empty folder with outside access and slash
  assert.deepEqual(call.args,['--model','gemini-4-neon-high','--input-format','stream-json','--output-format','stream-json','--print-timeout','480s','--disable-slash-commands','--settings','{"allowNonWorkspaceAccess":false}','--print','']);
  assert.deepEqual(JSON.parse(call.input),{event:'user',message:{content:prompt}});assert.ok(call.input.endsWith('\n'));
  assert.deepEqual(call.cwdEntries,[]);assert.ok(call.options.cwd.startsWith(os.tmpdir()));assert.equal(fs.existsSync(call.options.cwd),false,'the empty folder is removed afterwards');
- assert.deepEqual(call.options.env,{PATH:'bin'});
+ assert.deepEqual(call.options.env,{PATH:'bin',AGY_CLI_DISABLE_AUTO_UPDATE:'true'});
 });
 
 test('a turn given a working folder runs there without the isolation flags and leaves the folder alone',async t=>{
@@ -253,9 +268,10 @@ test('AGY weekly quota parser and 20% reserve guard ignore 5h drops and block on
 
 test('probeAgyUsage classifies success, missing executable, timeout, logged-out stderr/stdout JSON, and parse failure',async()=>{
  const makeProbeSpawn=({stdout='',stderr='',code=0,hang=false,throwError=null,emitError=null}={})=>{
-  const kills=[];
-  const spawnImpl=(exe,args)=>{
+  const kills=[],calls=[];
+  const spawnImpl=(exe,args,options)=>{
    if(exe==='taskkill.exe'){kills.push(args);return new EventEmitter();}
+   calls.push({exe,args,options});
    if(throwError)throw throwError;
    const child=Object.assign(new EventEmitter(),{pid:4343,stdout:new PassThrough(),stderr:new PassThrough(),stdin:new PassThrough(),kill:()=>{kills.push('kill');}});
    child.stdin.on('finish',()=>{
@@ -264,15 +280,19 @@ test('probeAgyUsage classifies success, missing executable, timeout, logged-out 
    });
    return child;
   };
-  return {spawnImpl,kills};
+  return {spawnImpl,kills,calls};
  };
  assert.deepEqual(await probeAgyUsage({exe:null}),{ok:false,reason:'missing',message:'AGY 실행 파일이 없습니다.'});
  const okPayload=JSON.stringify({status:'SUCCESS',command:{name:'usage',data:{groups:[{name:'Gemini Models',buckets:[
   {id:'gemini-weekly',window:'weekly',remaining_fraction:0.8706,reset_time:'2026-12-12T23:26:55Z'},
   {id:'gemini-5h',window:'5h',remaining_fraction:0.8328,reset_time:'2026-12-07T05:40:12Z'},
  ]}]}}});
- const okRes=await probeAgyUsage({exe:'agy.exe',spawnImpl:makeProbeSpawn({stdout:okPayload}).spawnImpl});
+ const okSpawn=makeProbeSpawn({stdout:okPayload});
+ const okRes=await probeAgyUsage({exe:'agy.exe',env:{PATH:'bin',agy_cli_disable_auto_update:'false'},spawnImpl:okSpawn.spawnImpl});
  assert.equal(okRes.ok,true);
+ assert.equal(okSpawn.calls[0].options.windowsHide,true);
+ assert.equal(okSpawn.calls[0].options.env.AGY_CLI_DISABLE_AUTO_UPDATE,'true');
+ assert.equal(okSpawn.calls[0].options.env.agy_cli_disable_auto_update,undefined);
  assert.equal(okRes.usage.weekly.remaining,0.8706);
  assert.equal(okRes.usage.fiveHour.remaining,0.8328);
 
@@ -478,6 +498,17 @@ test('new delegated Opus or Sonnet 5.5 runs (including readOnly, mapping xhigh t
  assert.equal(agy3pReviewModelId({provider:'google-vertex',model:'gemini-4-neon',thinking:'high'}),null);
 });
 
+test('Opus and Sonnet 5.6, which AGY does not serve, never become an AGY 3p target and are skipped without measuring',async t=>{
+ const runtimeDir=tempDir(t);let probes=0,ran=0;
+ for(const model of ['claude-opus-5-6','claude-sonnet-5-6'])for(const thinking of ['low','medium','high','xhigh']){
+  const spec={provider:'anthropic',model,thinking,taskId:'t1',cwd:'C:\\p'},input={...spec,enabled:true,exe:'agy.exe',runtimeDir,prompt:'p',probe:async()=>{probes++;return {ok:false};},run:async()=>{ran++;return {status:'ok',text:'x'};}};
+  assert.equal(isAgy3pModel(model),false);assert.equal(agy3pModelId(spec),null);assert.equal(agy3pReviewModelId(spec),null);
+  assert.deepEqual(await tryAgy3pFirst(input),{status:'skipped'},`${model} ${thinking}`);
+  assert.deepEqual(await tryAgy3pReview(input),{status:'skipped'},`${model} ${thinking}`);
+ }
+ assert.deepEqual([probes,ran],[0,0]);
+});
+
 test('the Gemini path does not change: tryAgyFirst still skips Anthropic models and is not held back by the 3p group',async t=>{
  const runtimeDir=tempDir(t);let ran=0;
  const run=async()=>{ran++;return {status:'ok',text:'답'};};
@@ -657,4 +688,43 @@ test('a usage refresh aimed at the 3p group measures even when the Gemini group 
  assert.deepEqual([state.known,state.group,state.remaining,state.fiveHourRemaining,state.stale,state.blocked],[true,'3p',0.5,0.4,false,false]);
  assert.deepEqual([given.length,given[0].exe,given[0].timeoutMs],[1,'agy.exe',AGY_USAGE_WAIT_MS]);assert.equal(AGY_USAGE_WAIT_MS,30_000);
  assert.equal((await ensureAgyUsage({exe:null,runtimeDir:tempDir(t),group:'3p',probe:async()=>{throw new Error('must not run');}})).known,false);
+});
+
+test('agyPaidFallbackBlocked and tryAgyFirst block Gemini minimal on paid Google/Vertex providers when agyFirst is enabled',async t=>{
+ // 유료 종량제 Google/Vertex + Gemini + minimal 조합은 차단(공급자 미지정 시 model 접두사에서 추출).
+ for(const spec of [
+  {enabled:true,provider:'google-vertex',model:'gemini-3.5-flash',thinking:'minimal'},
+  {enabled:true,provider:'google',model:'gemini-helium',thinking:'minimal'},
+  {enabled:true,provider:undefined,model:'google-vertex/gemini-3.5-flash',thinking:'minimal'},
+  {enabled:true,provider:'',model:'google/gemini-3.5-flash-lite',thinking:'MINIMAL'},
+  {enabled:true,provider:'google-vertex',model:'google-vertex/Gemini-3.6-Flash',thinking:' minimal '},
+ ])assert.equal(agyPaidFallbackBlocked(spec),true,JSON.stringify(spec));
+
+ // agyFirst 비활성(또는 생략), 비종량제(Copilot)/외부 게이트웨이, low 이상, max, 비-Gemini 모델은 차단하지 않는다.
+ for(const spec of [
+  {provider:'google-vertex',model:'gemini-3.5-flash',thinking:'minimal'},
+  {enabled:false,provider:'google-vertex',model:'gemini-3.5-flash',thinking:'minimal'},
+  {enabled:true,provider:'github-copilot',model:'gemini-3.5-flash',thinking:'minimal'},
+  {enabled:true,provider:'openrouter',model:'gemini-3.5-flash',thinking:'minimal'},
+  {enabled:true,provider:undefined,model:'gemini-3.5-flash',thinking:'minimal'},
+  {enabled:true,provider:'google-vertex',model:'gemini-3.5-flash',thinking:'low'},
+  {enabled:true,provider:'google-vertex',model:'gemini-4-neon',thinking:'max'},
+  {enabled:true,provider:'anthropic',model:'claude-opus-5-5',thinking:'minimal'},
+ ])assert.equal(agyPaidFallbackBlocked(spec),false,JSON.stringify(spec));
+
+ const label=agyFallbackBlockedLabel({thinking:'minimal'});
+ const err=agyFallbackBlockedError({model:'google-vertex/gemini-3.5-flash',thinking:'minimal'});
+ assert.match(label,/low 이상/);assert.match(label,/routing\.agyFirst/);
+ assert.match(err,/gemini-3\.5-flash minimal/);assert.match(err,/low 이상/);assert.match(err,/routing\.agyFirst/);
+
+ const runtimeDir=tempDir(t);let spawned=0;
+ const run=async()=>{spawned++;return {status:'ok',text:'never',usage};};
+ const blocked=await tryAgyFirst({enabled:true,exe:'agy.exe',runtimeDir,provider:'google-vertex',model:'gemini-3.5-flash',thinking:'minimal',prompt:'p',run});
+ assert.equal(blocked.status,'blocked');assert.equal(blocked.model,'gemini-3.5-flash');assert.equal(blocked.thinking,'minimal');
+ assert.match(blocked.message,/low 이상/);assert.match(blocked.message,/routing\.agyFirst/);
+ const prefixBlocked=await tryAgyFirst({enabled:true,exe:'agy.exe',runtimeDir,provider:undefined,model:'google-vertex/gemini-3.5-flash',thinking:'minimal',prompt:'p',run});
+ assert.equal(prefixBlocked.status,'blocked');assert.equal(prefixBlocked.model,'gemini-3.5-flash');
+ assert.deepEqual(await tryAgyFirst({enabled:false,exe:'agy.exe',runtimeDir,provider:'google-vertex',model:'gemini-3.5-flash',thinking:'minimal',prompt:'p',run}),{status:'skipped'});
+ assert.deepEqual(await tryAgyFirst({enabled:true,exe:'agy.exe',runtimeDir,provider:'github-copilot',model:'gemini-3.5-flash',thinking:'minimal',prompt:'p',run}),{status:'skipped'});
+ assert.equal(spawned,0);
 });

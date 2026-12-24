@@ -9,7 +9,7 @@ import { parseArgs } from 'node:util';
 import { collectAllSessions, collectExternalContext, computeSourceSignature } from './collect-sessions.mjs';
 import { reviewTodo, DEFAULT_TODO_MODEL, DEFAULT_TODO_THINKING } from './review-todo.mjs';
 import { formatKoreaIsoNow, repairSnapshotPiLinks, validateTodoSnapshot } from './validate-todo.mjs';
-import { applyOverrides, ingestInbox, makeItemKey, readOverrides, runPublishSerialized, withFileLock } from './todo-overrides.mjs';
+import { applyOverrides, backfillManualProjectPaths, ingestInbox, makeItemKey, OVERRIDES_FILE, readOverrides, runPublishSerialized, withFileLock, writeRegisteredProjectsCache } from './todo-overrides.mjs';
 import { connectorSettingsPath } from '../todo-connector/publish-todo.mjs';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..');
@@ -110,7 +110,7 @@ export async function runRefreshTodo({
   const recordStatus = async entry => {
     if (dryRun) return;
     try {
-      await writeJsonAtomic(statusPath, { checkedAt: formatKoreaIsoNow(new Date(now())), ...entry });
+      await writeJsonAtomic(statusPath, { checkedAt: formatKoreaIsoNow(new Date(now())), intervalMinutes: 30, ...entry });
     } catch {}
   };
 
@@ -174,10 +174,15 @@ export async function runRefreshTodo({
       ...(previousTodo?.userActions ?? []).map(a => a.projectPath),
       ...(previousTodo?.codexActions ?? []).map(a => a.projectPath),
     ].filter(Boolean);
+    const recentPiProjectPaths = (collected.sessions ?? [])
+      .filter(s => s?.source === 'Pi' && s.projectPath)
+      .map(s => s.projectPath);
     const externalContext = await collectExternalImpl({
       workspaceRoot: resolvedWorkspaceRoot,
       registeredProjects: collected.registeredProjects ?? [],
       priorityProjectPaths,
+      piSessionIndex: collected.piSessionIndex ?? [],
+      recentPiProjectPaths,
       maxAgeDays: cfg.maxAgeDays,
       now: now(),
     });
@@ -209,32 +214,73 @@ export async function runRefreshTodo({
   const piLinkOptions = {
     allowedProjectPaths: digest.allowedProjectPaths,
     sessions: digest.sessions,
+    tasks: digest.tasks,
     piSessionIndex: digest.piSessionIndex,
     piNativeAliases: digest.piNativeAliases,
     nonPiSessionIds: digest.nonPiSessionIds,
   };
 
+  const registeredProjects = digest.registeredProjects ?? [];
+  if (!dryRun && registeredProjects.length > 0) {
+    await writeRegisteredProjectsCache(resolvedDataDir, registeredProjects).catch(() => {});
+  }
+
+  const syncManualSnapshotItems = (snapshot, overrides) => {
+    if (!snapshot || !overrides?.manual?.length) return { snapshot, changed: false, count: 0 };
+    const manualById = new Map(overrides.manual.map(m => [m.id, m]));
+    let count = 0;
+    const patchList = list => (list ?? []).map(item => {
+      if (!item?.id || !manualById.has(item.id)) return item;
+      const m = manualById.get(item.id);
+      const nextPath = m.projectPathSource === 'none' ? null : (m.projectPath ?? null);
+      const nextOrigin = 'manual';
+      if ((item.projectPath ?? null) === nextPath && item.origin === nextOrigin && (item.threadId ?? null) === null) return item;
+      count++;
+      return { ...item, projectPath: nextPath, threadId: null, origin: nextOrigin };
+    });
+    const userActions = patchList(snapshot.userActions);
+    const codexActions = patchList(snapshot.codexActions);
+    if (count === 0) return { snapshot, changed: false, count: 0 };
+    return { snapshot: { ...snapshot, userActions, codexActions }, changed: true, count };
+  };
+
   if (!force && previousTodo?.sourceSignature && previousTodo.sourceSignature === digest.sourceSignature) {
     let repairedLinks = 0;
+    let repairedManualProjects = 0;
     const probe = repairSnapshotPiLinks(previousTodo, { ...piLinkOptions, skipItem: makeProtectedChecker(overridesBefore) });
-    if (probe.changed && !dryRun) {
+    const manualProbeOverrides = structuredClone(overridesBefore);
+    const manualBackfillProbe = backfillManualProjectPaths(manualProbeOverrides, { registeredProjects, snapshot: probe.snapshot });
+    const manualSyncProbe = syncManualSnapshotItems(probe.snapshot, manualProbeOverrides);
+    const needsUnchangedWrite = probe.changed || manualBackfillProbe.changed || manualSyncProbe.changed;
+    if (needsUnchangedWrite && !dryRun) {
       const lockPath = path.join(resolvedDataDir, '.todo-state.lock');
       try {
-        repairedLinks = await withFileLock(lockPath, async () => {
+        const applied = await withFileLock(lockPath, async () => {
           const current = await readJsonSafe(resolvedOutputPath);
-          if (!current) return 0;
+          if (!current) return { repairedLinks: 0, repairedManualProjects: 0 };
           const latestOverrides = await readOverrides(resolvedDataDir);
           const repaired = repairSnapshotPiLinks(current, { ...piLinkOptions, skipItem: makeProtectedChecker(latestOverrides) });
-          if (!repaired.changed) return 0;
-          validateTodoSnapshot(repaired.snapshot);
-          await writeJsonAtomic(resolvedOutputPath, repaired.snapshot);
-          return repaired.repairedCount;
+          const backfilled = backfillManualProjectPaths(latestOverrides, { registeredProjects, snapshot: repaired.snapshot });
+          const synced = syncManualSnapshotItems(repaired.snapshot, latestOverrides);
+          if (backfilled.changed) {
+            latestOverrides.updatedAt = formatKoreaIsoNow(new Date(now()));
+            await writeJsonAtomic(path.join(resolvedDataDir, OVERRIDES_FILE), latestOverrides);
+          }
+          if (repaired.changed || synced.changed) {
+            validateTodoSnapshot(synced.snapshot);
+            await writeJsonAtomic(resolvedOutputPath, synced.snapshot);
+          }
+          return { repairedLinks: repaired.repairedCount, repairedManualProjects: synced.count };
         });
+        repairedLinks = applied.repairedLinks;
+        repairedManualProjects = applied.repairedManualProjects;
       } catch {
         repairedLinks = 0;
+        repairedManualProjects = 0;
       }
-    } else if (probe.changed) {
+    } else if (needsUnchangedWrite) {
       repairedLinks = probe.repairedCount;
+      repairedManualProjects = manualSyncProbe.count;
     }
     const out = {
       status: 'unchanged',
@@ -242,6 +288,7 @@ export async function runRefreshTodo({
       counts: digest.counts,
       outputPath: resolvedOutputPath,
       ...(repairedLinks > 0 ? { repairedLinks } : {}),
+      ...(repairedManualProjects > 0 ? { repairedManualProjects } : {}),
       ...(inboxResult && inboxResult.processed > 0 ? { inbox: inboxResult } : {}),
     };
     await recordStatus(out);
@@ -303,14 +350,21 @@ export async function runRefreshTodo({
     const lockPath = path.join(resolvedDataDir, '.todo-state.lock');
     finalSnapshot = await withFileLock(lockPath, async () => {
       const latestOverrides = await readOverrides(resolvedDataDir);
-      const merged = applyOverrides(reviewed.snapshot, latestOverrides, { sessionLastUserAtMap, nowMs: now() });
+      const backfilled = backfillManualProjectPaths(latestOverrides, { registeredProjects, snapshot: reviewed.snapshot });
+      if (backfilled.changed) {
+        latestOverrides.updatedAt = formatKoreaIsoNow(new Date(now()));
+        await writeJsonAtomic(path.join(resolvedDataDir, OVERRIDES_FILE), latestOverrides);
+      }
+      const merged = applyOverrides(reviewed.snapshot, latestOverrides, { sessionLastUserAtMap, nowMs: now(), registeredProjects });
       await writeJsonAtomic(resolvedOutputPath, merged);
       return merged;
     });
   } else {
-    finalSnapshot = applyOverrides(reviewed.snapshot, overridesBefore, { sessionLastUserAtMap, nowMs: now() });
+    finalSnapshot = applyOverrides(reviewed.snapshot, overridesBefore, { sessionLastUserAtMap, nowMs: now(), registeredProjects });
   }
 
+  const allActions = [...(finalSnapshot.userActions ?? []), ...(finalSnapshot.codexActions ?? [])];
+  const longTitleCount = allActions.filter(a => [...String(a?.action ?? '')].length > 42).length;
   const out = {
     status: 'updated',
     route: reviewed.route,
@@ -321,6 +375,7 @@ export async function runRefreshTodo({
     counts: digest.counts,
     userActionCount: finalSnapshot.userActions.length,
     agentActionCount: finalSnapshot.codexActions.length,
+    longTitleCount,
     outputPath: resolvedOutputPath,
     attempts: reviewed.attempts,
     ...(inboxResult && inboxResult.processed > 0 ? { inbox: inboxResult } : {}),

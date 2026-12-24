@@ -2,7 +2,7 @@
 // 한도 기억과 대상 판정은 agy-cli.mjs가, AGY를 실제로 띄우는 일은 agy-acp-client.mjs의 runAgyAcpTurn이 맡는다. worker.mjs는 여기서 만든 것을 실행 순서에 끼운다.
 // 비대화 실행(agy --print)으로 띄우면 AGY가 셸 명령을 허가 없이 돌려 ADE의 명령 차단이 걸리지 않는다. ACP는 명령마다 허가를 물어 온다.
 // 넘길 때의 지시와 단계 사이의 기억은 worker-handoff.mjs에 있다. Anthropic 워커는 Claude Code CLI가 답하지 못했을 때 이 단계를 3p 묶음(tryAgy3pFirst)으로 써서 Pi 세션으로 넘긴다.
-import {tryAgyFirst,agyFallbackLabel,agyFailureHead,refreshAgyUsageInBackground,DEFAULT_RESERVE_RATIO} from './agy-cli.mjs';
+import {tryAgyFirst,agyFallbackLabel,agyFailureHead,agyPaidFallbackBlocked,agyFallbackBlockedLabel,agyFallbackBlockedError,refreshAgyUsageInBackground,DEFAULT_RESERVE_RATIO} from './agy-cli.mjs';
 import {runAgyAcpTurn} from './agy-acp-client.mjs';
 import {createWorkerHandoff} from './worker-handoff.mjs';
 export {handoffMessage} from './worker-handoff.mjs';
@@ -107,6 +107,15 @@ export function createAgyFirst({enabled,exe,runtimeDir,provider,model,thinking,c
  const report=data=>{if(data.label===shown)return;shown=data.label;emit('route',data);};
  // 앞 실행들은 받는 단계가 실제로 실행을 마친 뒤(delivered)에 잊는다. 그 전에 실패하면 다음 지시에 다시 붙는다.
  const toNext=message=>({message:memory.messageFor(nextStage,message)});
+ const blockPaidFallback=(reason={})=>{
+  memory.blocked();
+  const level=reason.thinking??thinking;
+  const label=agyFallbackBlockedLabel({thinking:level});
+  const errorMessage=reason.message||agyFallbackBlockedError({model:reason.model??model,thinking:level});
+  trace('agy.fallback_blocked',{status:'blocked',provider,model:reason.model??model,thinking:level,message:errorMessage},'warn');
+  report({via:'blocked',label,reason:errorMessage.replace(/\s+/g,' ').slice(0,300)});
+  return {completion:{type:'run_failed',data:{error:errorMessage}}};
+ };
  async function attempt({runId,taskId,continuation,message}){
   const instruction=memory.messageFor('agy',message);
   const reader=createAgyStepReader({runId,emit}),preface=readOnly?`${AGY_PREFACE}\nThis run is read-only: inspect files only; do not create, edit, delete files or run shell commands.`:AGY_PREFACE,prompt=preface+'\n\n'+instruction;controller=new AbortController();
@@ -115,6 +124,7 @@ export function createAgyFirst({enabled,exe,runtimeDir,provider,model,thinking,c
   try{result=settleAgyRun(await tryFirst({enabled,exe:executable,runtimeDir,provider,model,thinking,taskId,cwd,readOnly,continuation,prompt,timeoutMs,reserveRatio,onStep:reader.step,signal:controller.signal,run:input=>{launched=true;record({...input,prompt});return runTurn({...input,...(readOnly?{readOnly:true}:{})});}}));}
   catch(error){result={status:'failed',message:error.message};}
   finally{controller=undefined;reader.close();}
+  if(result.status==='blocked')return blockPaidFallback(result);
   if(result.status==='skipped')return toNext(message);
   // 실제 AGY 호출이 일어났을 때만 백그라운드로 잔여량을 갱신한다(단위 테스트의 가짜 tryFirst는 exe가 없으면 건너뛴다).
   const refresh=forceRefresh?launched:executable&&['ok','exhausted','denied','handback'].includes(result.status);
@@ -150,6 +160,8 @@ export function createAgyFirst({enabled,exe,runtimeDir,provider,model,thinking,c
    if(!shared)memory.begin();
    shown=undefined;
    if(isCancelled())return Promise.resolve({completion:{type:'cancelled',data:{}}});
+   // routing.agyFirst 활성 시 minimal은 continuation·!taskId·skip 경로를 포함해 유료 Vertex로 이탈하지 못하게 즉시 차단한다.
+   if(agyPaidFallbackBlocked({enabled,provider,model,thinking}))return Promise.resolve(blockPaidFallback());
    if(!taskId||continuation||skip?.(message))return Promise.resolve(toNext(message));
    return running=attempt({runId,taskId,continuation,message}).finally(()=>{running=undefined;});
   },

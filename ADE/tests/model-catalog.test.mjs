@@ -50,10 +50,10 @@ test('the extra model file is valid and only adds models to providers ADE alread
  }
 });
 
-test('only Gemini 4 Hydrogen and Neon offer xhigh on Vertex, and none offers max',async()=>{
- // xhigh는 Pi 1.6.1부터 Google 어댑터가 보내고 Vertex가 받는 것을 두 모델에서 실제 요청으로 확인했다. 다른 모델이 xhigh나 max를 내세우면 Vertex에서 확인한 적 없는 수준이다.
+test('only Gemini 4 Hydrogen and Neon and the added Gemini Helium offer xhigh on Vertex, and none offers max',async()=>{
+ // xhigh는 Pi 1.6.1부터 Google 어댑터가 보내고 Vertex가 받는 것을 세 모델에서 실제 요청으로 확인했다(Helium은 1.11.0). 다른 모델이 xhigh나 max를 내세우면 Vertex에서 확인한 적 없는 수준이다.
  const gemini=(await catalogModels()).find(provider=>provider.id==='gemini');
- assert.deepEqual(gemini.models.filter(model=>model.thinkingLevels.includes('xhigh')).map(model=>model.id).sort(),['gemini-4-hydrogen','gemini-4-neon']);
+ assert.deepEqual(gemini.models.filter(model=>model.thinkingLevels.includes('xhigh')).map(model=>model.id).sort(),['gemini-4-hydrogen','gemini-4-neon','gemini-helium']);
  assert.deepEqual(gemini.models.filter(model=>model.thinkingLevels.includes('max')).map(model=>model.id),[]);
 });
 
@@ -63,14 +63,30 @@ test('Gemini 4 Hydrogen and Neon and GPT-6.2 Astra and Sol and GPT-6.3 Astra are
  for(const id of ['gemini-4-hydrogen','gemini-4-neon'])assert.deepEqual(levels('gemini',id),['low','medium','high','xhigh'],id);
  for(const id of ['gpt-6.2-astra','gpt-6.2-sol','gpt-6.3-astra'])assert.deepEqual(levels('gpt',id),levels('gpt','gpt-6.1-sol'),id);
  assert.ok(levels('claude','claude-fable-5-2')?.includes('medium'));
+ for(const id of ['claude-opus-5-6','claude-sonnet-5-6'])assert.deepEqual(levels('claude',id),['low','medium','high','xhigh','max'],id);
  // 연결 목록(검사 설정)의 순서와 기본 모델이다.
  assert.deepEqual(catalog.map(provider=>provider.defaultModel),['gpt-6-astra','gemini-4-argon','claude-opus-5-5','gpt-6.1-sol']);
  for(const provider of catalog)assert.equal(new Set(provider.models.map(model=>model.id)).size,provider.models.length,provider.id+' lists no model twice');
  const runtime=await createRuntime({runtimeDir:catalogRuntime});
  try{
   // Codex의 창은 Copilot(105만)보다 작다. Copilot에서 Codex로 넘길 때 이 창에 드는지를 본다.
+  // Pi 1.11.0부터 추론을 수준으로 보낼지는 모델 ID보다 이 값이 먼저다. budget으로 바뀌면 고른 수준이 토큰 예산으로 나간다.
+  for(const {id} of catalog.find(provider=>provider.id==='gemini').models)assert.equal(runtime.getModel('gemini',id).compat?.thinkingConfig,'level',id);
   for(const [id,window] of [['gpt-6.2-astra',272000],['gpt-6.2-sol',500000],['gpt-6.3-astra',272000]])assert.equal(runtime.getModel('gpt',id).contextWindow,window,id);
  }finally{runtime.close();}
+});
+
+test('Gemini Helium, which Pi does not list for Vertex yet, resolves on the Gemini connection and sends thinking as a level',async()=>{
+ const runtime=await createRuntime({runtimeDir:catalogRuntime});
+ try{
+  const helium=runtime.getModel('gemini','gemini-helium'),neon=runtime.getModel('gemini','gemini-4-neon');
+  assert.deepEqual([helium.provider,helium.api,helium.baseUrl],[neon.provider,neon.api,neon.baseUrl]);
+  // ID에 버전이 없어 Pi가 ID로는 판정하지 못하는 값들이다.
+  assert.equal(helium.compat?.thinkingConfig,'level');assert.equal(helium.compat?.requiresToolCallId,true);
+  assert.equal(helium.contextWindow,1048576);
+ }finally{runtime.close();}
+ const listed=(await catalogModels()).find(provider=>provider.id==='gemini').models.find(model=>model.id==='gemini-helium');
+ assert.deepEqual(listed.thinkingLevels,['minimal','low','medium','high','xhigh']);
 });
 
 test('newer models come first, so the model list shows Gemini 4 Carbon right under the default without scrolling',async()=>{
@@ -83,7 +99,9 @@ test('newer models come first, so the model list shows Gemini 4 Carbon right und
  // 모델을 고르는 곳(/model, /triad models)이 읽는 목록: 기본 모델 다음이 더한 Gemini 4 모델들이고 한 화면(여섯 줄) 안에 든다.
  const catalog=await catalogModels(),listed=id=>catalog.find(provider=>provider.id===id).models.map(model=>model.id);
  assert.deepEqual(listed('gemini').slice(0,5),['gemini-4-argon','gemini-4-carbon','gemini-4-hydrogen','gemini-4-neon','gemini-3.8-flash']);
- assert.equal(listed('gemini').length,14);
+ assert.equal(listed('gemini').length,15);assert.ok(listed('gemini').includes('gemini-helium'));
+ // Claude 목록: 새 5.6 둘이 맨 위에 오지만 기본 모델은 그대로 claude-opus-5-5다(위 검사).
+ assert.deepEqual(listed('claude').slice(0,2).sort(),['claude-opus-5-6','claude-sonnet-5-6']);
  // GPT 목록: GPT-6.3 Astra가 맨 위, 그 아래 GPT-6.2 둘이다.
  assert.equal(listed('gpt')[0],'gpt-6.3-astra');
  assert.deepEqual(listed('gpt').slice(1,3).sort(),['gpt-6.2-astra','gpt-6.2-sol']);

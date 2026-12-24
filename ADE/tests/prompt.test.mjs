@@ -17,6 +17,7 @@ test('the director prompt names the configured default worker connection, and no
  const prompt=(role,defaultWorker)=>buildPrompt({project:{name:'Fixture',path:root},worker:{id:'w1',name:'W',role},folderPolicyFile:'',defaultWorker});
  const note=text=>/The default connection for delegated work is [^:]+:/.exec(text)?.[0];
  assert.equal(note(prompt('main',{connection:'claude',model:'claude-fable-5-2',thinkingLevel:'high'})),'The default connection for delegated work is claude (claude-fable-5-2, high):');
+ assert.equal(note(prompt('main',{connection:'claude',model:'claude-sonnet-5-6',thinkingLevel:'medium'})),'The default connection for delegated work is claude (claude-sonnet-5-6, medium):');
  assert.equal(note(prompt('main',{connection:'gemini',thinkingLevel:'low'})),'The default connection for delegated work is gemini (low):');
  assert.equal(note(prompt('main',{connection:'gpt'})),'The default connection for delegated work is gpt:');
  // 설정이 없으면 문장이 통째로 빠지고 앞뒤 문장이 한 칸으로 이어진다.

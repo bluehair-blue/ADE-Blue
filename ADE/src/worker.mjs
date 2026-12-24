@@ -12,6 +12,7 @@ import {createAgentSession,DefaultResourceLoader,SessionManager,SettingsManager}
 import {createRuntime,geminiCompactionSettings} from './model-runtime.mjs';
 import {createTools} from './tools.mjs';
 import {createImageTools,installImageContext} from './image-context.mjs';
+import {installPiCompletionGuard} from './completion-guard.mjs';
 import {buildPrompt,createDateNotice,createPromptSnapshot,redact} from './prompt.mjs';
 import {writeRequestRecord,debugRequestRecord} from './request-records.mjs';
 import {runClaude} from './claude-runtime.mjs';
@@ -47,7 +48,7 @@ async function init(config){options=config;debug=createDebugLogger({runtimeDir:c
  if(useNativeClaude){nativeSessionId=config.worker.nativeSessionId;ready=true;send({type:'ready',nativeSessionId,systemPrompt:promptText,provider:{id:config.worker.provider,transport:'official-claude-cli',label:'Claude 공식 CLI'}});return;}
  const connectionLabel=(findConnection(config.worker.provider)?.label||config.worker.provider)+' 연결';
  // 구독 단계들과 Pi 세션이 함께 쓰는 기억이다. Anthropic 워커는 Claude Code CLI 1차 → AGY(3p) 2차 → Pi 세션 3차 순서다.
- // AGY 3p 대상은 Opus·Sonnet 5.5(low~xhigh, AGY는 high 상한)의 새 위임이며 ADE 도구를 짚은 지시는 건너뛴다.
+ // AGY 3p 대상은 Opus·Sonnet 5.5(low~xhigh, AGY는 high 상한)의 새 위임이며 ADE 도구를 짚은 지시는 건너뛴다. Opus·Sonnet 5.6은 AGY에 없어 Claude Code CLI 다음이 바로 Pi 세션이다.
  handoff=createWorkerHandoff();
  const workerProvider=providerOf(config.worker.provider),isAnthropic=workerProvider==='anthropic';
  const agy3pEligible=isAnthropic&&routing.agyFirst&&isAgy3pModel(config.worker.model);
@@ -67,6 +68,8 @@ async function init(config){options=config;debug=createDebugLogger({runtimeDir:c
  const dateNotice=createDateNotice();
  const loader=new DefaultResourceLoader({cwd:config.project.path,agentDir:dir,settingsManager,noContextFiles:true,noExtensions:true,noSkills:true,noPromptTemplates:true,noThemes:true,systemPrompt:promptText,appendSystemPromptOverride:()=>[],agentsFilesOverride:()=>({agentsFiles:[]}),extensionFactories:[pi=>{
   installImageContext(pi,{cwd:config.project.path,acceptsLargeBody:runtime.acceptsLargeBody});
+  // 완료 검사. 읽기 전용 위임(검토·협의)은 고치지 않으므로 걸지 않는다.
+  installPiCompletionGuard(pi,{libraryRoot:readOnly?'':config.libraryRoot,cwd:config.project.path});
   pi.on('before_agent_start',()=>{promptText=buildPrompt(options);const notice=options.snapshot.changes({peers:options.peers});return {systemPrompt:promptText,...(notice?{message:{customType:'ade_workspace',content:notice,display:false}}:{})};});
   pi.on('before_agent_start',()=>{const text=dateNotice.next();return text?{message:{customType:'ade_date',content:text,display:false}}:undefined;});
   pi.on('before_provider_request',e=>{retryReporter.requestStarted();const id=String(++requestSeq)+'-'+Date.now(),at=new Date().toISOString();const record=redact({id,at,workerId:config.worker.id,systemPrompt:promptText,provider:config.worker.provider,model:config.worker.model,transport:'pi-provider-api',auditScope:'Provider request body after Pi serialization, before transport. Authentication headers excluded. Tool declarations can appear in transcript updates as well as top-level tools.',retryPolicy:{providerRetries:0,sdkAttempts:isGeminiProvider(providerOf(config.worker.provider))?1:undefined},providerPromptAdditions:provider?.providerPromptAdditions??[],payload:e.payload});const written=writeRequestRecord(path.join(dir,'requests'),id,record,{parts:!!config.requestParts});trace('provider.request',debugRequestRecord(record,written));event('request',{id,at,systemPrompt:promptText});});

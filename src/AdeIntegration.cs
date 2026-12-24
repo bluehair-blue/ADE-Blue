@@ -2,25 +2,38 @@ using System.Diagnostics;
 using System.Text.Json;
 using System.Text;
 
-namespace AdeNext;
+namespace AdeBlue;
 
 sealed record AdeIntegration(string AppRoot, string MonitorUrl, string Launcher, string? Project, string RuntimeDir)
 {
+    // data/ade-integration.json의 경로가 사라져 설정으로 바꿔 읽었으면 그 안내. 그 파일을 그대로 썼거나 파일이 없으면 null이다.
+    internal string? Warning { get; init; }
+    internal static Action<string> Warn = message => Console.Error.WriteLine(message);
+    static string? warned;
     internal static AdeIntegration? Read(string root,WidgetSettings? settings=null)
     {
         // data/ade-integration.json이 있으면 그것을 먼저 쓴다(설정 파일이 생기기 전의 설치). 없으면 저장소의 ADE 폴더와 설정의 포트·런타임으로 정한다.
         // 설정은 필요할 때만 읽어, 옛 파일로 도는 설치가 깨진 settings.json에 막히지 않게 한다.
         WidgetSettings Settings() => settings??=WidgetSettings.Read(root);
         var file=Path.Combine(root,"data","ade-integration.json");
-        if(!File.Exists(file)){
-            var ade=Path.Combine(root,"ADE");
-            return Directory.Exists(ade)?Checked(ade,Path.Combine(ade,"start-pi.cmd"),$"http://127.0.0.1:{Settings().Port}/monitor.html",null,Settings().RuntimeDir):null;
-        }
+        var ade=Path.Combine(root,"ADE");var ownLauncher=Path.Combine(ade,"start-pi.cmd");
+        AdeIntegration FromSettings() => Checked(ade,ownLauncher,$"http://127.0.0.1:{Settings().Port}/monitor.html",null,Settings().RuntimeDir);
+        if(!File.Exists(file))return Directory.Exists(ade)?FromSettings():null;
         using var doc=JsonDocument.Parse(File.ReadAllText(file));var value=doc.RootElement;
         if(!value.TryGetProperty("enabled",out var enabled)||!enabled.GetBoolean())return null;
+        var app=value.GetProperty("appRoot").GetString()!;var launcher=value.GetProperty("launcher").GetString()!;
+        // 폴더를 옮기거나 이름을 바꾼 경우다. 적힌 경로가 있으면 저장소 밖이어도 사용자가 고른 것이므로 그대로 쓴다.
+        // 저장소의 ADE에도 실행기가 없으면 바꿔 봐야 열 수 없으니 적힌 값대로 두고 원래의 오류를 낸다.
+        if((!Directory.Exists(app)||!File.Exists(launcher))&&File.Exists(ownLauncher)){
+            var missing=Directory.Exists(app)?launcher:app;
+            var warning=$"data/ade-integration.json의 경로({missing})가 없어 settings.json으로 전환합니다. 경로를 갱신하려면 Deploy-AdeIntegration.ps1 -SetPaths를 실행하세요.";
+            // 관제 창이 이 함수를 되풀이해 부르므로 같은 안내는 한 번만 낸다.
+            if(warned!=warning){warned=warning;Warn(warning);}
+            return FromSettings() with { Warning=warning };
+        }
         var project=value.TryGetProperty("project",out var p)?p.GetString():null;
         var runtime=value.TryGetProperty("runtimeDir",out var configuredRuntime)&&configuredRuntime.ValueKind!=JsonValueKind.Null?configuredRuntime.GetString():Settings().RuntimeDir;
-        return Checked(value.GetProperty("appRoot").GetString()!,value.GetProperty("launcher").GetString()!,value.GetProperty("monitorUrl").GetString()!,project,runtime);
+        return Checked(app,launcher,value.GetProperty("monitorUrl").GetString()!,project,runtime);
     }
     static AdeIntegration Checked(string appRoot,string launcherPath,string address,string? project,string? runtime)
     {
@@ -114,6 +127,7 @@ sealed record AdeIntegration(string AppRoot, string MonitorUrl, string Launcher,
     internal static void SelfTest(string root)
     {
         var fixture=Path.Combine(root,"qa","ade-integration-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(Path.Combine(fixture,"data"));
+        var elsewhere=fixture+"-밖";
         var checks=0;void Check(bool ok,string message){checks++;if(!ok)throw new Exception(message);}
         try{
             var home=Path.Combine(fixture,"home");
@@ -150,10 +164,10 @@ sealed record AdeIntegration(string AppRoot, string MonitorUrl, string Launcher,
             Check(sources.TodoSource==Path.Combine(fixture,"settings","할 일.json"),"Relative todo source not resolved from the root: "+sources.TodoSource);
             Check(sources.TodoCloudFolder==Path.Combine(fixture,"lib","drive"),"Todo cloudFolder did not expand environment variables: "+sources.TodoCloudFolder);
             Check(sources.UsageRows.Select(row=>$"{row.Id}|{row.Label}|{row.Link}").SequenceEqual(["claude|Claude|https://claude.ai/settings/usage","local-1|로컬|"]),"Usage rows read incorrectly");
-            Settings(new{widget=new{todo=new{source="%FIXTURE_LIB%\\todo.json",cloudFolder="~/Drive/ADE Next"}}});
+            Settings(new{widget=new{todo=new{source="%FIXTURE_LIB%\\todo.json",cloudFolder="~/Drive/ADE Blue"}}});
             var expandedCloud=WidgetSettings.Read(fixture,env);
             Check(expandedCloud.TodoSource==Path.Combine(fixture,"lib","todo.json"),"Todo source did not expand environment variables");
-            Check(expandedCloud.TodoCloudFolder==Path.Combine(home,"Drive","ADE Next"),"Todo cloudFolder did not expand ~");
+            Check(expandedCloud.TodoCloudFolder==Path.Combine(home,"Drive","ADE Blue"),"Todo cloudFolder did not expand ~");
             Settings(new{widget=new{todo=new{source="~/Documents/할 일.json"}}});
             Check(WidgetSettings.Read(fixture,env).TodoSource==Path.Combine(home,"Documents","할 일.json"),"Todo source did not expand ~");
             var app=Path.Combine(fixture,"ADE");Directory.CreateDirectory(app);
@@ -174,11 +188,29 @@ sealed record AdeIntegration(string AppRoot, string MonitorUrl, string Launcher,
             var rejected=false;try{config.LaunchInfo("a&whoami");}catch(InvalidDataException){rejected=true;}Check(rejected,"Unsafe project ID accepted");
             Write("https://example.com/monitor.html");rejected=false;try{Read(fixture,configured);}catch(InvalidDataException){rejected=true;}Check(rejected,"Remote monitor accepted");
             Write(enabled:false);Check(Read(fixture,configured) is null,"Disabled integration active");
+            // 적힌 경로가 사라졌을 때만 저장소의 ADE와 settings.json으로 바꿔 읽는다.
+            var gone=Path.Combine(fixture,"옮기기 전","ADE");var outside=Path.Combine(elsewhere,"ADE");
+            void Locate(string folder,string? launcher=null)=>File.WriteAllText(file,JsonSerializer.Serialize(new{enabled=true,appRoot=folder,monitorUrl="http://127.0.0.1:47950/monitor.html",launcher=launcher??Path.Combine(folder,"start-pi.cmd"),project="kept",runtimeDir=runtime}));
+            var warnings=new List<string>();var warn=Warn;Warn=warnings.Add;
+            try{
+                Locate(gone);rejected=false;try{Read(fixture,configured);}catch(InvalidDataException){rejected=true;}
+                Check(rejected&&warnings.Count==0,"Missing ADE paths accepted without a usable ADE in the repository");
+                File.WriteAllText(Path.Combine(app,"start-pi.cmd"),"");
+                var moved=Read(fixture,configured)!;
+                Check(moved with{Warning=null}==derived,"Missing appRoot did not fall back to <root>/ADE and settings.json");
+                Check(moved.Warning is { } text&&text.Contains(gone)&&text.Contains("Deploy-AdeIntegration.ps1 -SetPaths")&&warnings.SequenceEqual([text]),"Fallback did not name the missing path and the repair command");
+                Read(fixture,configured);Check(warnings.Count==1,"The same fallback was announced again");
+                Directory.CreateDirectory(outside);Locate(outside);
+                Check(Read(fixture,configured) is { Warning:{ } half }&&half.Contains(Path.Combine(outside,"start-pi.cmd")),"Missing launcher in an existing folder did not fall back");
+                File.WriteAllText(Path.Combine(outside,"start-pi.cmd"),"");
+                var external=Read(fixture,configured)!;
+                Check(external.AppRoot==outside&&external.Launcher==Path.Combine(outside,"start-pi.cmd")&&external.MonitorUrl=="http://127.0.0.1:47950/monitor.html"&&external.RuntimeDir==runtime&&external.Project=="kept"&&external.Warning is null,"An existing ADE outside the repository was replaced");
+            }finally{Warn=warn;}
             var json=JsonSerializer.Serialize(new{projects=new[]{new{id="p1",path=app},new{id="p2",path=Path.Combine(app,"other")}}});
             Check(FindProject(json,app+Path.DirectorySeparatorChar)=="p1"&&FindProject(json,Path.Combine(app,"unknown")) is null,"Project folder mapping incorrect");
             var duplicates=JsonSerializer.Serialize(new{projects=new[]{new{id="p1",path=app},new{id="p2",path=app}}});
             rejected=false;try{FindProject(duplicates,app);}catch(InvalidOperationException){rejected=true;}Check(rejected,"Ambiguous project mapping accepted");
-        }finally{Directory.Delete(fixture,true);}
+        }finally{Directory.Delete(fixture,true);if(Directory.Exists(elsewhere))Directory.Delete(elsewhere,true);}
         Directory.CreateDirectory(Path.Combine(root,"qa"));
         File.WriteAllText(Path.Combine(root,"qa","ade-integration-tests.json"),JsonSerializer.Serialize(new{passed=true,checks,modelCalls=0,processLaunches=0},Program.Json));
     }

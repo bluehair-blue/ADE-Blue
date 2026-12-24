@@ -1204,3 +1204,92 @@ test('installAgyMain syncs external turns appended after lastSyncedMessage and r
     fs.rmSync(runtimeDir, { recursive: true, force: true });
   }
 });
+
+test('installAgyMain blocks Gemini minimal before pre-turn compaction or Vertex fallback, and recovers cleanly when switched to low', async t => {
+  const runtimeDir = tempDir(t);
+  const { session, nativeCalls } = createMockSession({ provider: 'google-vertex', modelId: 'gemini-3.5-flash', thinkingLevel: 'minimal', contextWindow: 1000 });
+  let autoCompactionCalls = 0;
+  let originalCheckCalls = 0;
+  session.settingsManager = { getCompactionSettings: () => ({ enabled: true, reserveTokens: 900, keepRecentTokens: 100 }) };
+  session.sessionManager.buildSessionProjection = () => ({ messages: session.agent.state.messages });
+  session._runAutoCompaction = async () => { autoCompactionCalls++; return true; };
+  session._checkCompaction = async () => { originalCheckCalls++; return true; };
+  session._isRetryableError = () => true;
+
+  const statuses = [];
+  let clientCount = 0;
+  const prompts = [];
+  const agyMain = installAgyMain({
+    session, runtimeDir, cwd: runtimeDir, enabled: true, exe: () => 'agy.exe', reserveRatio: 0.05,
+    getTools: () => [], refreshUsage: () => null, agyMcpConfigFile: null,
+    onStatus: text => statuses.push(text),
+    bridgeFactory: async () => ({ mcpServerSpec: { name: 'ade', command: 'node', args: [] }, setSoftTimeoutMs() {}, pendingDetached: () => [], abortTurnCalls: async () => {}, close: async () => {} }),
+    clientFactory: ({ onUpdate }) => {
+      clientCount++;
+      return {
+        running: true,
+        sessionId: `sid-${clientCount}`,
+        ensureSession: async () => `sid-${clientCount}`,
+        prompt: async ({ promptBlocks, model, thinkingLevel }) => {
+          prompts.push({ model, thinkingLevel, text: promptBlocks.map(b => b.text).join('\n') });
+          onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'RECOVERY_OK' } });
+          return { stopReason: 'end_turn', usage: { inputTokens: 80, outputTokens: 15 } };
+        },
+        close() {},
+      };
+    },
+  });
+  t.after(() => agyMain.dispose());
+
+  // 1) 문맥이 압축 임계치를 넘긴 상태여도 minimal 차단 상태에서는 사전 자동 압축(_runAutoCompaction)이 실행되지 않아야 한다.
+  const hugeMsg = { role: 'user', content: 'x'.repeat(2000), timestamp: 1 };
+  session.agent.state.messages.push(hugeMsg);
+  const preCompactRan = await session._checkCompaction(hugeMsg, false);
+  assert.equal(preCompactRan, false, 'pre-turn compaction must be suppressed while blocked');
+  assert.equal(autoCompactionCalls, 0);
+  assert.equal(originalCheckCalls, 0);
+
+  // 2) runPromptMessages 차단: Vertex 네이티브 0회, ACP 클라이언트 0회, 오류 턴 방출 및 CLI 표식(재시도·사후 압축 억제).
+  await session.agent.runPromptMessages([{ role: 'user', content: 'BLOCKED_PROMPT', timestamp: 2 }]);
+  assert.equal(nativeCalls.length, 0);
+  assert.equal(clientCount, 0);
+  const blockedAssistant = session.agent.state.messages.at(-1);
+  assert.equal(blockedAssistant.role, 'assistant');
+  assert.equal(blockedAssistant.stopReason, 'error');
+  assert.match(blockedAssistant.errorMessage, /low 이상/);
+  assert.match(blockedAssistant.errorMessage, /routing\.agyFirst/);
+  assert.equal(session._isRetryableError(blockedAssistant), false, 'blocked turn must not trigger Pi auto-retry');
+  assert.equal(await session._checkCompaction(blockedAssistant, true), false, 'blocked turn must not trigger post-turn compaction');
+  assert.equal(await session._checkCompaction(blockedAssistant, false), false, 'blocked CLI turn must also suppress pre-turn compaction');
+  assert.equal(autoCompactionCalls, 0);
+  assert.match(statuses.at(-1), /유료 Vertex\/Google 폴백 차단/);
+
+  // 3) runContinuation도 minimal 상태에서는 네이티브 폴백 없이 차단.
+  await session.agent.runContinuation();
+  assert.equal(nativeCalls.length, 0);
+  assert.equal(clientCount, 0);
+  assert.equal(session.agent.state.messages.at(-1).stopReason, 'error');
+
+  // 4) 복구 턴(Blocked -> Recovery): 사고 수준을 low로 올리면 차단 상태 잔류 없이 AGY ACP로 정상 실행된다.
+  session.agent.state.thinkingLevel = 'low';
+  await session.agent.runPromptMessages([{ role: 'user', content: 'RECOVERY_TURN', timestamp: 3 }]);
+  assert.equal(nativeCalls.length, 0);
+  assert.equal(clientCount, 1);
+  assert.equal(prompts.length, 1);
+  assert.equal(prompts[0].model, 'gemini-3.5-flash');
+  assert.equal(prompts[0].thinkingLevel, 'low');
+  assert.match(prompts[0].text, /RECOVERY_TURN/);
+  assert.doesNotMatch(prompts[0].text, /BLOCKED_PROMPT/, 'blocked prompt must not leak into recovery context');
+  const recoveredAssistant = session.agent.state.messages.at(-1);
+  assert.equal(recoveredAssistant.stopReason, 'stop');
+  assert.equal(recoveredAssistant.content.map(c => c.text).join(''), 'RECOVERY_OK');
+  assert.match(statuses.at(-1), /AGY 구독 · gemini-3\.5-flash-low/);
+
+  // 5) enabled: false이면 minimal 요청이 네이티브로 정상 통과한다.
+  const off = createMockSession({ provider: 'google-vertex', modelId: 'gemini-3.5-flash', thinkingLevel: 'minimal' });
+  const offMain = installAgyMain({ session: off.session, runtimeDir, cwd: runtimeDir, enabled: false, exe: () => 'agy.exe', getTools: () => [], refreshUsage: () => null });
+  t.after(() => offMain.dispose());
+  await off.session.agent.runPromptMessages([{ role: 'user', content: 'OFF_ALLOWED', timestamp: 4 }]);
+  assert.equal(off.nativeCalls.length, 1);
+  assert.equal(off.session.agent.state.messages.at(-1).content[0].text, 'PI_NATIVE_REPLY');
+});

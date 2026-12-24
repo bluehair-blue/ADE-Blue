@@ -1,6 +1,7 @@
 // 오른쪽 집중 보기(.session-reader)와 1600px 이상 고정 미리보기(.preview-pane).
 // 참여자 전환 칩, 의견 2열 비교, 4탭(응답 / 지시 · 도구 / 결과물 / 대화), 200ms 스트리밍 마크다운 배칭을 맡는다.
-import { setMarkdown, showMarkdownPreview, isMarkdownArtifact, copyTextVerified } from './markdown.js';
+import { setMarkdown, showMarkdownPreview, isMarkdownArtifact } from './markdown.js';
+import { copyTextVerified, markCopyButtonFeedback } from './ui-clipboard.js';
 import { statusMark, STATUS_NAMES, uiIcon } from './monitor-icons.js';
 import { artifactIcon } from './artifact-icons.js';
 import { showImagePreview, patchHTML } from './ui-interaction.js';
@@ -24,6 +25,21 @@ const stamp = v => { const t = Date.parse(v); return Number.isFinite(t) ? t : 0;
 function setText(el, value) {
   const text = String(value ?? '');
   if (el && el.textContent !== text) el.textContent = text;
+}
+
+function setAttr(el, name, value) {
+  const next = String(value ?? '');
+  if (el && el.getAttribute(name) !== next) el.setAttribute(name, next);
+}
+
+function setHidden(el, flag) {
+  const next = Boolean(flag);
+  if (el && el.hidden !== next) el.hidden = next;
+}
+
+function setTitle(el, value) {
+  const next = String(value ?? '');
+  if (el && el.title !== next) el.title = next;
 }
 
 function safeURL(value) {
@@ -79,6 +95,8 @@ export function createThreadReader({
   onToggleCompare,
   onOpenArtifact,
   onOpenFileLink,
+  onFileFallback,
+  onOpenFileMenu,
   onCloseFile,
   onResumeSession,
   onNotice,
@@ -89,12 +107,17 @@ export function createThreadReader({
   let inlineArtifact = null;
   let inlineRenderedKey = '';
   let inlineController = null;
+  let inlineOpenTicket = 0;
+  let inlineManualRefreshId = null;
   let pinnedArtifact = null;
   let pinnedRenderedKey = '';
   let pinnedController = null;
+  let pinnedOpenTicket = 0;
+  let pinnedManualRefreshId = null;
   let standaloneFile = null;
   let standaloneRenderedKey = '';
   let standaloneController = null;
+  let standaloneOpenTicket = 0;
   let standaloneReturnScroll = null;
   let streamTimer = null;
   let renderedSignature = '';
@@ -102,6 +125,97 @@ export function createThreadReader({
   let activeProseEl = null;
   const CONV_STEP = 100;
   let convVisibleCount = CONV_STEP;
+  let indicatorTab = null;
+  let indicatorThreadId = null;
+  let pendingSlideTab = null;
+  let lastTabX = null;
+  let lastTabW = null;
+  let slideGen = 0;
+  let slideResetTimer = null;
+  let disposed = false;
+
+  function clearTabSlide() {
+    if (slideResetTimer) {
+      clearTimeout(slideResetTimer);
+      slideResetTimer = null;
+    }
+    delete tabsEl.dataset.indicatorSlide;
+  }
+
+  function syncTabIndicator({ forceSnap = false, fromObserver = false } = {}) {
+    if (disposed || !tabsEl || tabsEl.hidden) return;
+    const activeBtn = tabsEl.querySelector('.r-tab.active');
+    if (!activeBtn) return;
+    const navRect = tabsEl.getBoundingClientRect();
+    const btnRect = activeBtn.getBoundingClientRect();
+    if (!btnRect.width) return;
+    const x = Math.round((btnRect.left - navRect.left + tabsEl.scrollLeft) * 100) / 100;
+    const w = Math.round(btnRect.width * 100) / 100;
+    const nextTab = activeBtn.dataset.tab || null;
+    const wasPending = !fromObserver && pendingSlideTab !== null && pendingSlideTab === nextTab;
+    if (!fromObserver) pendingSlideTab = null;
+
+    const alreadyReady = tabsEl.dataset.indicatorReady === '1';
+    const tabChanged = indicatorTab !== null && nextTab !== indicatorTab;
+    const geomChanged = x !== lastTabX || w !== lastTabW;
+
+    if (!forceSnap && !tabChanged && !geomChanged && alreadyReady) return;
+
+    // 굵기(500→600) 전환 직후 ResizeObserver가 미세 폭 변화(<=2px)를 알려도 진행 중인 클릭 슬라이드를 끊지 않는다.
+    if (fromObserver && !forceSnap && !tabChanged && tabsEl.dataset.indicatorSlide === '1'
+      && lastTabX !== null && lastTabW !== null
+      && Math.abs(x - lastTabX) <= 2 && Math.abs(w - lastTabW) <= 2) {
+      tabsEl.style.setProperty('--tab-x', `${x}px`);
+      tabsEl.style.setProperty('--tab-w', String(w));
+      lastTabX = x;
+      lastTabW = w;
+      return;
+    }
+
+    const shouldSlide = !forceSnap
+      && alreadyReady
+      && wasPending
+      && tabChanged
+      && !matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    if (shouldSlide) {
+      if (slideResetTimer) clearTimeout(slideResetTimer);
+      const gen = ++slideGen;
+      tabsEl.dataset.indicatorSlide = '1';
+      slideResetTimer = setTimeout(() => {
+        if (slideGen === gen) {
+          delete tabsEl.dataset.indicatorSlide;
+          slideResetTimer = null;
+        }
+      }, 260);
+    } else {
+      slideGen += 1;
+      clearTabSlide();
+    }
+
+    tabsEl.style.setProperty('--tab-x', `${x}px`);
+    tabsEl.style.setProperty('--tab-w', String(w));
+    tabsEl.dataset.indicatorReady = '1';
+    indicatorTab = nextTab;
+    lastTabX = x;
+    lastTabW = w;
+  }
+
+  const onTabTransitionEnd = event => {
+    if (event.target === tabsEl && event.pseudoElement === '::after') clearTabSlide();
+  };
+  tabsEl?.addEventListener('transitionend', onTabTransitionEnd);
+
+  const tabsResizeObserver = typeof ResizeObserver === 'function' && tabsEl
+    ? new ResizeObserver(() => syncTabIndicator({ fromObserver: true }))
+    : null;
+  if (tabsResizeObserver && tabsEl) {
+    tabsResizeObserver.observe(tabsEl);
+    for (const btn of tabsEl.querySelectorAll('.r-tab[data-tab]')) {
+      tabsResizeObserver.observe(btn);
+    }
+  }
+  document.fonts?.ready?.then(() => { if (!disposed) syncTabIndicator({ fromObserver: true }); }).catch(() => {});
 
   function workerOf(workerId) {
     return (stateRef?.workers || []).find(w => w.id === workerId);
@@ -169,21 +283,22 @@ export function createThreadReader({
       const key = block.dataset.commandKey;
       const btn = block.querySelector('[data-code-copy]');
       if (!tracked || !key || !tracked.has(key)) {
-        delete block.dataset.shellCopy;
+        if ('shellCopy' in block.dataset) delete block.dataset.shellCopy;
         if (btn) {
-          btn.dataset.copyDefaultTitle = '명령 코드 복사';
-          btn.setAttribute('aria-label', '명령 코드 복사');
-          if (!btn.dataset.copyState) btn.title = '명령 코드 복사';
+          if (btn.dataset.copyDefaultTitle !== '명령 코드 복사') btn.dataset.copyDefaultTitle = '명령 코드 복사';
+          setAttr(btn, 'aria-label', '명령 코드 복사');
+          if (!btn.dataset.copyState) setTitle(btn, '명령 코드 복사');
         }
         continue;
       }
       const done = copied.has(key);
-      block.dataset.shellCopy = done ? 'done' : 'pending';
+      const nextState = done ? 'done' : 'pending';
+      if (block.dataset.shellCopy !== nextState) block.dataset.shellCopy = nextState;
       if (btn) {
         const label = done ? '명령 코드 다시 복사 (복사됨)' : '명령 코드 복사 (미복사)';
-        btn.dataset.copyDefaultTitle = label;
-        btn.setAttribute('aria-label', label);
-        if (!btn.dataset.copyState) btn.title = label;
+        if (btn.dataset.copyDefaultTitle !== label) btn.dataset.copyDefaultTitle = label;
+        setAttr(btn, 'aria-label', label);
+        if (!btn.dataset.copyState) setTitle(btn, label);
       }
     }
   }
@@ -209,18 +324,57 @@ export function createThreadReader({
     await copyTextVerified(String(text ?? ''), { label: okMessage, okMessage, source: 'reader', button });
   }
 
-  async function renderArtifactInto(box, artifact, { force = false, controllerRef }) {
+  async function copyArtifactPath(artifact, button = null) {
+    const targetPath = String(artifact?.path || artifact?.name || '').trim();
+    if (!targetPath) {
+      markCopyButtonFeedback(button, false, 'EMPTY_PATH');
+      onNotice?.({ kind: 'error', title: '복사할 파일 경로가 없습니다.', code: 'EMPTY_PATH' });
+      return;
+    }
+    await copyTextVerified(targetPath, {
+      label: '파일 경로',
+      okMessage: '파일 경로를 복사했습니다.',
+      okHint: targetPath,
+      source: 'path',
+      button,
+    });
+  }
+
+  function notifyRefreshResult(result, error = null) {
+    if (error) {
+      onNotice?.({
+        kind: 'error',
+        title: '파일을 새로고침하지 못했습니다.',
+        hint: error.message || '잠시 후 다시 시도해 주세요.',
+      });
+      return;
+    }
+    if (!result || result.status === 'aborted') return;
+    if (result.status === 'ok') {
+      onNotice?.({ kind: 'ok', title: '파일을 새로고침했습니다.' });
+    } else if (result.status === 'loading') {
+      onNotice?.({ kind: 'info', title: '미리보기를 다시 불러옵니다.' });
+    } else {
+      onNotice?.({
+        kind: 'error',
+        title: '파일을 새로고침하지 못했습니다.',
+        hint: result.error || '파일을 읽지 못했습니다.',
+      });
+    }
+  }
+
+  async function renderArtifactInto(box, artifact, { force = false, controllerRef, reportError = true }) {
     controllerRef.current?.abort();
     const controller = controllerRef.current = new AbortController();
     box.replaceChildren();
     if (!artifact) {
       box.innerHTML = '<p class="empty">결과물을 선택하면 미리보기가 열립니다.</p>';
-      return;
+      return { status: 'error', error: '표시할 파일이 없습니다.' };
     }
     const url = safeURL(artifact.url);
     if (!url) {
       box.innerHTML = '<p class="empty">파일 주소를 준비하는 중입니다.</p>';
-      return;
+      return { status: 'error', error: '파일 주소를 준비하는 중입니다.' };
     }
     const u = new URL(url);
     u.searchParams.set('_ade_v', String(force ? Date.now() : artifact.version || ''));
@@ -228,11 +382,25 @@ export function createThreadReader({
 
     if (artifact.kind === 'image' || /\.(png|jpe?g|gif|webp|avif|svg|bmp)$/.test(name)) {
       const img = document.createElement('img');
-      img.src = u.href;
       img.alt = artifact.name || '결과 이미지';
-      img.onerror = () => { if (!controller.signal.aborted) onNotice?.('이미지를 불러오지 못했습니다.', true); };
+      const settled = new Promise(resolve => {
+        const done = res => {
+          img.onload = null;
+          img.onerror = null;
+          controller.signal.removeEventListener('abort', onAbort);
+          resolve(res);
+        };
+        const onAbort = () => done({ status: 'aborted' });
+        controller.signal.addEventListener('abort', onAbort, { once: true });
+        img.onload = () => done({ status: 'ok' });
+        img.onerror = () => {
+          if (!controller.signal.aborted && reportError) onNotice?.('이미지를 불러오지 못했습니다.', true);
+          done({ status: 'error', error: '이미지를 불러오지 못했습니다.' });
+        };
+      });
+      img.src = u.href;
       showImagePreview(box, img);
-      return;
+      return settled;
     }
     if (['audio', 'video'].includes(artifact.kind) || /\.(mp4|webm|mp3|wav|ogg)$/.test(name)) {
       const media = document.createElement(artifact.kind === 'audio' || /\.(mp3|wav|ogg)$/.test(name) ? 'audio' : 'video');
@@ -240,7 +408,7 @@ export function createThreadReader({
       media.preload = 'metadata';
       media.src = u.href;
       box.append(media);
-      return;
+      return { status: 'loading' };
     }
     if (['program', 'html', 'web', 'app', 'pdf'].includes(artifact.kind) || /\.(html?|pdf)$/.test(name)) {
       const frame = document.createElement('iframe');
@@ -248,7 +416,7 @@ export function createThreadReader({
       frame.setAttribute('sandbox', 'allow-scripts allow-forms allow-modals allow-popups' + (u.origin !== location.origin ? ' allow-same-origin' : ''));
       frame.src = u.href;
       box.append(frame);
-      return;
+      return { status: 'loading' };
     }
 
     const pre = document.createElement('pre');
@@ -258,18 +426,21 @@ export function createThreadReader({
       const res = await apiFetch(u.href, { method: 'GET', signal: controller.signal });
       if (!res.ok) throw new Error(`파일 읽기 실패 (${res.status})`);
       const text = await res.text();
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted) return { status: 'aborted' };
       if (isMarkdownArtifact(artifact, res)) {
         showMarkdownPreview(box, text, u.href);
-        return;
+        return { status: 'ok' };
       }
       let formatted = text;
       if (/\.json$/i.test(name)) {
         try { formatted = JSON.stringify(JSON.parse(text), null, 2); } catch {}
       }
       pre.textContent = formatted;
+      return { status: 'ok' };
     } catch (err) {
-      if (!controller.signal.aborted) pre.textContent = err.message;
+      if (controller.signal.aborted) return { status: 'aborted' };
+      pre.textContent = err.message;
+      return { status: 'error', error: err.message };
     }
   }
 
@@ -277,27 +448,30 @@ export function createThreadReader({
   const pinnedCtrlHolder = { get current() { return pinnedController; }, set current(v) { pinnedController = v; } };
   const standaloneCtrlHolder = { get current() { return standaloneController; }, set current(v) { standaloneController = v; } };
 
-  async function openAndSyncArtifact(artifact) {
+  async function openAndSyncArtifact(artifact, { throwOnError = false } = {}) {
     if (!artifact?.projectId || !artifact?.path) return artifact;
     try {
       const opened = await onOpenArtifact?.(artifact.projectId, artifact.path);
       return opened || artifact;
-    } catch {
+    } catch (err) {
+      if (throwOnError) throw err;
       return artifact;
     }
   }
 
-  async function setPinned(artifact, { force = false, notifyServer = true } = {}) {
+  async function setPinned(artifact, { force = false, notifyServer = true, throwOnError = false, reportError = true } = {}) {
+    const ticket = ++pinnedOpenTicket;
     if (!artifact) {
       pinnedArtifact = null;
       pinnedRenderedKey = '';
       pinnedController?.abort();
       delete document.body.dataset.preview;
       pinnedContentEl.replaceChildren();
-      return;
+      return { status: 'ok' };
     }
     document.body.dataset.preview = 'open';
-    const target = notifyServer ? await openAndSyncArtifact(artifact) : artifact;
+    const target = notifyServer ? await openAndSyncArtifact(artifact, { throwOnError }) : artifact;
+    if (ticket !== pinnedOpenTicket) return { status: 'aborted' };
     pinnedArtifact = target;
     setText(pinnedNameEl, target.name || target.path || '결과물');
     setText(pinnedPathEl, target.path || target.name || '');
@@ -305,16 +479,49 @@ export function createThreadReader({
     if (href) pinnedExternalEl.href = href;
     else pinnedExternalEl.removeAttribute('href');
     const renderKey = `${target.id}:${force ? Date.now() : target.version || ''}`;
-    if (!force && pinnedRenderedKey === renderKey) return;
+    if (!force && pinnedRenderedKey === renderKey) return { status: 'ok' };
     pinnedRenderedKey = renderKey;
-    await renderArtifactInto(pinnedContentEl, target, { force, controllerRef: pinnedCtrlHolder });
+    return renderArtifactInto(pinnedContentEl, target, { force, controllerRef: pinnedCtrlHolder, reportError });
   }
 
   pinnedCloseEl.onclick = () => { void setPinned(null); };
-  pinnedRefreshEl.onclick = () => { if (pinnedArtifact) void setPinned(pinnedArtifact, { force: true, notifyServer: true }); };
-  pinnedCopyPathEl.onclick = () => { if (pinnedArtifact) void copyText(pinnedArtifact.path || pinnedArtifact.name || '', '파일 경로를 복사했습니다.', pinnedCopyPathEl); };
+  pinnedRefreshEl.onclick = async () => {
+    if (!pinnedArtifact) return;
+    const targetId = pinnedArtifact.id;
+    pinnedManualRefreshId = targetId;
+    try {
+      const result = await setPinned(pinnedArtifact, { force: true, notifyServer: true, throwOnError: true, reportError: false });
+      if (pinnedArtifact?.id === targetId) notifyRefreshResult(result);
+    } catch (err) {
+      if (pinnedArtifact?.id === targetId) notifyRefreshResult(null, err);
+    } finally {
+      if (pinnedManualRefreshId === targetId) pinnedManualRefreshId = null;
+    }
+  };
+  pinnedCopyPathEl.onclick = () => { if (pinnedArtifact) void copyArtifactPath(pinnedArtifact, pinnedCopyPathEl); };
+  pinnedPathEl?.addEventListener('click', event => {
+    if (!pinnedArtifact) return;
+    onOpenFileMenu?.({
+      target: { projectId: pinnedArtifact.projectId, path: pinnedArtifact.path },
+      anchorEl: pinnedPathEl,
+      byKeyboard: event.detail === 0,
+    });
+  });
+  pinnedPathEl?.addEventListener('contextmenu', event => {
+    if (!pinnedArtifact || event.shiftKey || !getSelection().isCollapsed) return;
+    event.preventDefault();
+    onOpenFileMenu?.({
+      target: { projectId: pinnedArtifact.projectId, path: pinnedArtifact.path },
+      anchorEl: pinnedPathEl,
+      x: event.clientX,
+      y: event.clientY,
+      byKeyboard: false,
+    });
+  });
 
   function openStandalone(artifact) {
+    standaloneOpenTicket += 1;
+    inlineOpenTicket += 1;
     if (!standaloneFile) standaloneReturnScroll = bodyEl.scrollTop;
     standaloneFile = artifact;
     renderedSignature = '';
@@ -323,20 +530,62 @@ export function createThreadReader({
     bodyEl.scrollTop = 0;
   }
 
-  // 응답이나 문서에 걸린 파일 링크. 옆 미리보기 열이 있는 폭이면 거기에, 아니면 이 보기 자리에 연다.
-  // 문서 미리보기 안의 링크는 그 문서가 있는 폴더를 기준으로 푼다.
-  async function openFileLink(anchor) {
+  // 응답이나 문서에 걸린 파일 링크의 프로젝트·기준 문서 계산 (좌클릭·우클릭 공용)
+  function fileLinkTarget(anchor) {
     const inDocument = anchor.closest('.markdown-preview');
     const source = !inDocument ? null : pinnedContentEl.contains(anchor) ? pinnedArtifact : standaloneFile || inlineArtifact;
-    const projectId = source?.projectId || activeParticipant()?.projectId || detail?.thread?.projectId;
+    const projectId = source?.projectId || activeParticipant()?.projectId || detail?.thread?.projectId || null;
+    const link = anchor.dataset.fileLink || '';
+    return {
+      ...(projectId ? { projectId } : {}),
+      link,
+      ...(source?.path ? { from: source.path } : {}),
+    };
+  }
+
+  function resolveContextTarget(el) {
+    const anchor = el.closest?.('a[data-file-link]');
+    if (anchor) return { target: fileLinkTarget(anchor), anchorEl: anchor };
+
+    const targetBtn = el.closest?.('.target-file-btn[data-file-target]');
+    if (targetBtn) {
+      const projectId = activeParticipant()?.projectId || detail?.thread?.projectId || null;
+      return { target: { ...(projectId ? { projectId } : {}), link: targetBtn.dataset.fileTarget }, anchorEl: targetBtn };
+    }
+
+    const artRow = el.closest?.('.artifact-row[data-artifact]') || el.closest?.('.artifact-row-wrap')?.querySelector('.artifact-row[data-artifact]');
+    if (artRow) {
+      const chosen = (detail?.artifacts || []).find(a => a.id === artRow.dataset.artifact);
+      if (chosen) return { target: { projectId: chosen.projectId, path: chosen.path }, anchorEl: el.closest?.('.row-menu-btn') || artRow };
+    }
+
+    const pathBtn = el.closest?.('.inline-preview-title[data-file-path]');
+    if (pathBtn) {
+      const art = standaloneFile || inlineArtifact;
+      if (art?.path) return { target: { projectId: art.projectId, path: art.path }, anchorEl: pathBtn };
+    }
+    return null;
+  }
+
+  // 응답이나 문서에 걸린 파일 링크. 옆 미리보기 열이 있는 폭이면 거기에, 아니면 이 보기 자리에 연다.
+  // 문서 미리보기 안의 링크는 그 문서가 있는 폴더를 기준으로 푼다.
+  async function openFileTarget(target, anchorEl = null) {
+    const looksAbsolute = typeof target?.link === 'string' && (/^file:/i.test(target.link) || /^[a-z]:[\\/]/i.test(target.link));
     try {
-      if (!projectId) throw new Error('이 링크가 속한 프로젝트를 알 수 없습니다.');
-      const opened = await onOpenFileLink?.({ projectId, link: anchor.dataset.fileLink, ...(source?.path ? { from: source.path } : {}) });
+      if (!target?.projectId && !looksAbsolute) throw new Error('이 링크가 속한 프로젝트를 알 수 없습니다.');
+      const opened = await onOpenFileLink?.(target);
       if (!opened?.id) throw new Error('이 파일은 미리보기로 열 수 없습니다.');
       if (matchMedia('(min-width: 1600px)').matches) await setPinned(opened, { notifyServer: false });
       else openStandalone(opened);
     } catch (err) {
-      onNotice?.(err.message, true);
+      if (err?.inspect && onFileFallback) {
+        if (err.inspect.code === 'NOT_FOUND' || !err.inspect.actions?.reveal?.allowed) {
+          onNotice?.(err.message, true);
+        }
+        onFileFallback({ inspect: err.inspect, target, anchorEl });
+      } else {
+        onNotice?.(err.message, true);
+      }
     }
   }
 
@@ -347,10 +596,28 @@ export function createThreadReader({
       // 링크의 글을 끌어서 고른 것은 누른 것이 아니다.
       if (event.type === 'keydown' ? event.key !== 'Enter' : !getSelection().isCollapsed) return;
       event.preventDefault();
-      void openFileLink(anchor);
+      void openFileTarget(fileLinkTarget(anchor), anchor);
+    };
+    const openMenuByContext = event => {
+      if (event.shiftKey || !getSelection().isCollapsed) return;
+      const found = resolveContextTarget(event.target);
+      if (!found) return;
+      event.preventDefault();
+      const byKeyboard = event.button !== 2 || (event.clientX === 0 && event.clientY === 0);
+      onOpenFileMenu?.({ target: found.target, anchorEl: found.anchorEl, x: byKeyboard ? null : event.clientX, y: byKeyboard ? null : event.clientY, byKeyboard });
+    };
+    const openMenuByKey = event => {
+      // ContextMenu 키는 브라우저가 contextmenu 이벤트를 직접 내므로 Shift+F10만 처리해 이중 요청을 막는다.
+      if (!(event.shiftKey && event.key === 'F10')) return;
+      const found = resolveContextTarget(event.target);
+      if (!found) return;
+      event.preventDefault();
+      onOpenFileMenu?.({ target: found.target, anchorEl: found.anchorEl, byKeyboard: true });
     };
     root.addEventListener('click', activate);
     root.addEventListener('keydown', activate);
+    root.addEventListener('contextmenu', openMenuByContext);
+    root.addEventListener('keydown', openMenuByKey);
   }
 
   participantChipsEl.addEventListener('click', event => {
@@ -369,7 +636,10 @@ export function createThreadReader({
 
   tabsEl.addEventListener('click', event => {
     const btn = event.target.closest('.r-tab[data-tab]');
-    if (btn) onSelectTab?.(btn.dataset.tab);
+    if (btn) {
+      pendingSlideTab = btn.dataset.tab || null;
+      onSelectTab?.(btn.dataset.tab);
+    }
   });
 
   function activeParticipant() {
@@ -380,22 +650,31 @@ export function createThreadReader({
   function renderHeader(now = Date.now()) {
     if (standaloneFile) {
       setText(titleEl, standaloneFile.name || standaloneFile.path || '파일 미리보기');
-      if (resumeBtnEl) resumeBtnEl.hidden = true;
-      const pName = projectNameOf(standaloneFile.projectId);
+      setHidden(resumeBtnEl, true);
+      const pName = !stateRef?.projectId || standaloneFile.projectId !== stateRef.projectId
+        ? projectNameOf(standaloneFile.projectId)
+        : '';
+      metaEl._html = null;
       setText(metaEl, [pName, standaloneFile.path].filter(Boolean).join(' · '));
-      participantsBarEl.hidden = true;
-      tabsEl.hidden = true;
+      setHidden(participantsBarEl, true);
+      setHidden(tabsEl, true);
+      clearTabSlide();
+      pendingSlideTab = null;
       return;
     }
-    tabsEl.hidden = false;
+    setHidden(tabsEl, false);
     if (!detail?.thread) {
       setText(titleEl, '지시를 선택하면 상세 내용이 표시됩니다');
-      if (resumeBtnEl) resumeBtnEl.hidden = true;
+      setHidden(resumeBtnEl, true);
+      metaEl._html = null;
       setText(metaEl, '');
-      participantsBarEl.hidden = true;
+      setHidden(participantsBarEl, true);
       setText(tabCountToolsEl, '');
       setText(tabCountArtifactsEl, '');
       setText(tabCountConvEl, '');
+      indicatorThreadId = null;
+      pendingSlideTab = null;
+      syncTabIndicator({ forceSnap: true });
       return;
     }
 
@@ -404,10 +683,10 @@ export function createThreadReader({
     setText(titleEl, thread.title || (thread.kind === 'conversation' ? '이전 대화' : '지시 준비 중'));
     if (resumeBtnEl) {
       const canResume = Boolean(detail.conversation?.resumable && detail.conversation?.key);
-      resumeBtnEl.hidden = !canResume;
+      setHidden(resumeBtnEl, !canResume);
       if (canResume) {
         const convLabel = detail.conversation.title || thread.title || '선택한 세션';
-        resumeBtnEl.title = `새 Pi 콘솔에서 이어가기 · ${convLabel}`;
+        setTitle(resumeBtnEl, `새 Pi 콘솔에서 이어가기 · ${convLabel}`);
       }
     }
 
@@ -422,16 +701,25 @@ export function createThreadReader({
     } else if (thread.kind === 'conversation') {
       metaParts.push('이전 대화');
     }
-    const projName = projectNameOf(thread.projectId);
-    const convTitle = detail.conversation?.title;
-    if (projName || convTitle) {
-      metaParts.push(projName && convTitle && convTitle !== thread.title ? `${projName} › ${convTitle}` : (projName || convTitle));
+    const projName = !stateRef?.projectId || thread.projectId !== stateRef.projectId
+      ? projectNameOf(thread.projectId)
+      : '';
+    const convTitle = detail.conversation?.title || '';
+    const titleNorm = String(thread.title || '').trim();
+    const convNorm = String(convTitle).trim();
+    const convDistinct = convNorm && titleNorm && !convNorm.startsWith(titleNorm) && !titleNorm.startsWith(convNorm);
+    const contextText = projName && convDistinct ? `${projName} › ${convNorm}` : (projName || (convDistinct ? convNorm : ''));
+    const metaHtml = metaParts.map(item => `<span>${esc(item)}</span>`);
+    if (contextText) metaHtml.push(`<span class="meta-context" title="${esc(contextText)}">${esc(contextText)}</span>`);
+    const nextMetaHtml = metaHtml.join('');
+    if (metaEl._html !== nextMetaHtml) {
+      metaEl._html = nextMetaHtml;
+      metaEl.innerHTML = nextMetaHtml;
     }
-    metaEl.innerHTML = metaParts.map(item => `<span>${esc(item)}</span>`).join('<span>·</span>');
 
     const participants = detail.participants || [];
     if (participants.length > 1) {
-      participantsBarEl.hidden = false;
+      setHidden(participantsBarEl, false);
       let opIdx = 0;
       const chipsHtml = participants.map(item => {
         if (item.role === 'opinion') opIdx++;
@@ -452,13 +740,21 @@ export function createThreadReader({
         participantChipsEl.innerHTML = chipsHtml;
       }
       const opinions = participants.filter(item => item.role === 'opinion');
-      compareBtnEl.hidden = opinions.length < 2;
+      setHidden(compareBtnEl, opinions.length < 2);
       compareBtnEl.classList.toggle('active', Boolean(stateRef?.compareOpinions && opinions.length >= 2));
     } else {
-      participantsBarEl.hidden = true;
+      setHidden(participantsBarEl, true);
     }
 
-    const toolTotal = p ? Math.max(Number(p.toolCount) || 0, toolGroups(p.events || []).size) : 0;
+    let toolTotal = 0;
+    if (p) {
+      const evs = p.events || [];
+      if (p._toolGroupCountLen !== evs.length) {
+        p._toolGroupCountLen = evs.length;
+        p._toolGroupCount = toolGroups(evs).size;
+      }
+      toolTotal = Math.max(Number(p.toolCount) || 0, p._toolGroupCount);
+    }
     const artTotal = (detail.artifacts || []).length;
     const convTotal = Number(detail.totalMessages) || (detail.messages || []).length;
     setText(tabCountToolsEl, toolTotal ? String(toolTotal) : '');
@@ -467,6 +763,14 @@ export function createThreadReader({
 
     for (const btn of tabsEl.querySelectorAll('.r-tab[data-tab]')) {
       btn.classList.toggle('active', btn.dataset.tab === stateRef?.tab);
+    }
+    const threadSwitched = detail.thread.id !== indicatorThreadId;
+    indicatorThreadId = detail.thread.id;
+    if (threadSwitched) pendingSlideTab = null;
+    // 1초 tick·200ms 스트리밍 flush에서는 강제 동기 레이아웃을 피하고, 실제 탭 전환·초기 배치만 즉시 계산한다.
+    // SSE 카운트 자릿수 변화로 폭이 바뀐 경우는 각 .r-tab의 ResizeObserver가 레이아웃 완료 후 무리플로 스냅한다.
+    if (tabsEl.dataset.indicatorReady !== '1' || stateRef?.tab !== indicatorTab || pendingSlideTab !== null) {
+      syncTabIndicator({ forceSnap: threadSwitched });
     }
   }
 
@@ -562,26 +866,35 @@ export function createThreadReader({
         node.className = 'tool-line';
         node.dataset.toolKey = k;
         node.innerHTML = '<summary><span class="tool-name"></span><span class="tool-preview"></span><span class="tool-status"></span></summary><pre></pre>';
+        node._refs = {
+          nameEl: node.querySelector('.tool-name'),
+          prevEl: node.querySelector('.tool-preview'),
+          statusEl: node.querySelector('.tool-status'),
+          preEl: node.querySelector('pre'),
+        };
         node.addEventListener('toggle', () => {
-          setText(node.querySelector('pre'), node.open ? displayText(node._payload) : '');
+          setText(node._refs.preEl, node.open ? displayText(node._payload) : '');
         });
         toolNodes.set(k, node);
       }
+      const { nameEl, prevEl, statusEl, preEl } = node._refs;
       const { start, end } = group;
       node._payload = { input: start?.args ?? start?.input, output: end?.result ?? end?.output, error: end?.error };
       const failed = Boolean(end && (end.isError || end.error || end.type === 'tool_error' || end.result?.isError || end.result?.details?.isError));
       const name = start?.name || end?.name || start?.tool || end?.tool || '도구';
-      setText(node.querySelector('.tool-name'), name);
+      setText(nameEl, name);
       const preview = toolPreview(group);
-      const prevEl = node.querySelector('.tool-preview');
       setText(prevEl, preview);
-      prevEl.title = preview;
-      const statusEl = node.querySelector('.tool-status');
+      setTitle(prevEl, preview);
       statusEl.classList.toggle('failed', failed);
       const durSeconds = start?.at && end?.at ? Math.max(0, Math.round((stamp(end.at) - stamp(start.at)) / 1000)) : null;
       const label = end ? (failed ? '실패' : '종료') : '실행 중';
-      patchHTML(statusEl, `${durSeconds != null ? `${durSeconds}초 · ` : ''}${uiIcon(end ? (failed ? 'error' : 'check') : 'running')}<span>${label}</span>`);
-      if (node.open) setText(node.querySelector('pre'), displayText(node._payload));
+      const statusHtml = `${durSeconds != null ? `${durSeconds}초 · ` : ''}${uiIcon(end ? (failed ? 'error' : 'check') : 'running')}<span>${label}</span>`;
+      if (statusEl._html !== statusHtml) {
+        statusEl._html = statusHtml;
+        patchHTML(statusEl, statusHtml);
+      }
+      if (node.open) setText(preEl, displayText(node._payload));
 
       const expected = prev ? prev.nextElementSibling : container.firstElementChild;
       if (expected !== node) container.insertBefore(node, expected);
@@ -598,17 +911,17 @@ export function createThreadReader({
     const wait = participant.status === 'waiting' ? sessionWait(participant, worker, now) : null;
     const activeOp = op && (!op.runId || op.runId === participant.runId) && live.has(participant.status);
     if (activeOp) {
-      retryBox.hidden = false;
+      setHidden(retryBox, false);
       setText(retryBox.querySelector('.retry-status'), op.kind === 'pacing' ? pacingText(op, now) : retryText(op, now));
     } else if (wait) {
-      retryBox.hidden = false;
+      setHidden(retryBox, false);
       setText(retryBox.querySelector('.retry-status'), `${wait.kind === 'pacing' ? '호출 간격 조절' : '자동 재시도'} · ${wait.seconds}초 후`);
     } else {
-      retryBox.hidden = true;
+      setHidden(retryBox, true);
     }
 
     const hist = operationHistory({ events: participant.events || [] });
-    historyBox.hidden = !hist.length;
+    setHidden(historyBox, !hist.length);
     if (hist.length) {
       const sig = JSON.stringify(hist);
       if (historyBox._sig !== sig) {
@@ -639,7 +952,7 @@ export function createThreadReader({
         label.textContent = [`의견 ${idx + 1}`, providerLabel(op.provider), op.model, STATUS_NAMES[op.status] || '', op.route].filter(Boolean).join(' · ');
         const copyBtn = document.createElement('button');
         copyBtn.type = 'button';
-        copyBtn.className = 'copy-btn';
+        copyBtn.className = 'copy-btn ghost-btn';
         copyBtn.dataset.markdownCopy = '';
         copyBtn.textContent = '마크다운 원문 복사';
         copyBtn.onclick = () => void copyText(op.output || '', '마크다운 원문을 복사했습니다.', copyBtn);
@@ -678,7 +991,7 @@ export function createThreadReader({
         info.textContent = '이전 대화의 마지막 응답';
         const copyBtn = document.createElement('button');
         copyBtn.type = 'button';
-        copyBtn.className = 'copy-btn';
+        copyBtn.className = 'copy-btn ghost-btn';
         copyBtn.dataset.markdownCopy = '';
         copyBtn.textContent = '마크다운 원문 복사';
         copyBtn.onclick = () => void copyText(lastAssistant.text, '마크다운 원문을 복사했습니다.', copyBtn);
@@ -710,7 +1023,7 @@ export function createThreadReader({
     statusInfo.textContent = responseStatusText(p, STATUS_NAMES[p.status]);
     const copyBtn = document.createElement('button');
     copyBtn.type = 'button';
-    copyBtn.className = 'copy-btn';
+    copyBtn.className = 'copy-btn ghost-btn';
     copyBtn.dataset.markdownCopy = '';
     copyBtn.textContent = '마크다운 원문 복사';
     copyBtn.onclick = () => void copyText(activeParticipant()?.output || '', '마크다운 원문을 복사했습니다.', copyBtn);
@@ -775,10 +1088,20 @@ export function createThreadReader({
     const filesSec = wrap.querySelector('.files-section');
     filesSec.hidden = !files.length;
     if (files.length) {
+      const projectId = p.projectId || detail?.thread?.projectId || null;
       filesSec.querySelector('ul').replaceChildren(...files.map(f => {
         const li = document.createElement('li');
-        li.className = 'mono';
-        li.textContent = String(f);
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'target-file-btn mono';
+        btn.dataset.fileTarget = String(f);
+        const label = document.createElement('span');
+        label.className = 'target-file-label';
+        label.textContent = String(f);
+        btn.append(label);
+        btn.title = '클릭: 미리보기 또는 열기 선택 · 우클릭: 파일 메뉴';
+        btn.onclick = () => void openFileTarget({ ...(projectId ? { projectId } : {}), link: String(f) }, btn);
+        li.append(btn);
         return li;
       }));
     }
@@ -800,9 +1123,11 @@ export function createThreadReader({
     bodyEl.replaceChildren(wrap);
   }
 
-  async function selectInlineArtifact(artifact, { force = false, notifyServer = true } = {}) {
-    if (!artifact) return;
-    const target = notifyServer ? await openAndSyncArtifact(artifact) : artifact;
+  async function selectInlineArtifact(artifact, { force = false, notifyServer = true, throwOnError = false, reportError = true } = {}) {
+    const ticket = ++inlineOpenTicket;
+    if (!artifact) return { status: 'error', error: '표시할 파일이 없습니다.' };
+    const target = notifyServer ? await openAndSyncArtifact(artifact, { throwOnError }) : artifact;
+    if (ticket !== inlineOpenTicket) return { status: 'aborted' };
     inlineArtifact = target;
     const listRoot = bodyEl.querySelector('.artifact-rows');
     if (listRoot) {
@@ -813,27 +1138,38 @@ export function createThreadReader({
     const titleNode = bodyEl.querySelector('.inline-preview-title');
     const extLink = bodyEl.querySelector('.inline-external-link');
     const box = bodyEl.querySelector('.preview-box');
-    if (!box) return;
+    if (!box) return { status: 'aborted' };
     setText(titleNode, target.path || target.name || '결과물');
     const href = safeURL(target.url);
     if (href) extLink.href = href;
     else extLink.removeAttribute('href');
 
     const renderKey = `${target.id}:${force ? Date.now() : target.version || ''}`;
-    if (!force && inlineRenderedKey === renderKey && box.childElementCount > 0) return;
+    if (!force && inlineRenderedKey === renderKey && box.childElementCount > 0) return { status: 'ok' };
     inlineRenderedKey = renderKey;
-    await renderArtifactInto(box, target, { force, controllerRef: inlineCtrlHolder });
+    return renderArtifactInto(box, target, { force, controllerRef: inlineCtrlHolder, reportError });
   }
 
   function renderArtifactListRows(container) {
     const items = detail?.artifacts || [];
-    container.innerHTML = items.map(a => (
-      `<button type="button" class="artifact-row${inlineArtifact?.id === a.id ? ' selected' : ''}" data-artifact="${esc(a.id)}" title="${esc(a.path || a.name)}">`
+    const html = items.map(a => (
+      `<div class="artifact-row-wrap">`
+      + `<button type="button" class="artifact-row" data-artifact="${esc(a.id)}" title="${esc(a.path || a.name)}">`
       + `${artifactIcon(a)}`
       + `<span class="artifact-name">${esc(a.name || a.path)}</span>`
       + `<span class="artifact-path-note mono">${esc(a.path || '')}</span>`
       + `</button>`
+      + `<button type="button" class="row-menu-btn" aria-label="${esc(a.name || a.path)} 파일 메뉴 열기" title="파일 메뉴 열기">${uiIcon('more')}</button>`
+      + `</div>`
     )).join('');
+    if (container._html !== html) {
+      container._html = html;
+      container.innerHTML = html;
+    }
+    const selectedId = inlineArtifact?.id || '';
+    for (const row of container.querySelectorAll('.artifact-row')) {
+      row.classList.toggle('selected', row.dataset.artifact === selectedId);
+    }
   }
 
   function renderArtifactsBody() {
@@ -852,15 +1188,15 @@ export function createThreadReader({
     const shell = document.createElement('div');
     shell.className = 'artifacts-layout';
     shell.innerHTML = `
-      <div class="artifact-rows" aria-label="결과물 목록"></div>
+      <div class="artifact-rows scroll-cue" aria-label="결과물 목록"></div>
       <div class="inline-preview-shell">
         <div class="inline-preview-bar">
-          <span class="inline-preview-title mono"></span>
+          <button type="button" class="inline-preview-title mono path-trigger" data-file-path="" title="우클릭하거나 눌러 파일 메뉴 열기"></button>
           <div class="inline-preview-actions">
-            <button type="button" class="copy-btn pin-preview-btn">옆에 고정</button>
-            <a class="copy-btn inline-external-link" target="_blank" rel="noopener">새 창</a>
-            <button type="button" class="copy-btn inline-refresh-btn">새로고침</button>
-            <button type="button" class="copy-btn inline-copy-path-btn">경로 복사</button>
+            <button type="button" class="copy-btn ghost-btn pin-preview-btn">옆에 고정</button>
+            <a class="copy-btn ghost-btn inline-external-link" target="_blank" rel="noopener">새 창</a>
+            <button type="button" class="copy-btn ghost-btn inline-refresh-btn">새로고침</button>
+            <button type="button" class="copy-btn ghost-btn inline-copy-path-btn">경로 복사</button>
           </div>
         </div>
         <div class="preview-box" id="preview"></div>
@@ -869,17 +1205,44 @@ export function createThreadReader({
     const listRoot = shell.querySelector('.artifact-rows');
     renderArtifactListRows(listRoot);
     listRoot.addEventListener('click', event => {
+      const menuBtn = event.target.closest('.row-menu-btn');
+      if (menuBtn) {
+        event.preventDefault();
+        event.stopPropagation();
+        const found = resolveContextTarget(menuBtn);
+        if (found) onOpenFileMenu?.({ target: found.target, anchorEl: menuBtn, byKeyboard: event.detail === 0 });
+        return;
+      }
       const btn = event.target.closest('.artifact-row[data-artifact]');
       if (!btn) return;
       const chosen = (detail?.artifacts || []).find(a => a.id === btn.dataset.artifact);
       if (chosen) void selectInlineArtifact(chosen, { force: false, notifyServer: true });
     });
-    shell.querySelector('.inline-refresh-btn').onclick = () => {
-      if (inlineArtifact) void selectInlineArtifact(inlineArtifact, { force: true, notifyServer: true });
+    const titleTrigger = shell.querySelector('.inline-preview-title');
+    titleTrigger.onclick = event => {
+      if (!inlineArtifact?.path) return;
+      onOpenFileMenu?.({
+        target: { projectId: inlineArtifact.projectId, path: inlineArtifact.path },
+        anchorEl: titleTrigger,
+        byKeyboard: event.detail === 0,
+      });
+    };
+    shell.querySelector('.inline-refresh-btn').onclick = async () => {
+      if (!inlineArtifact) return;
+      const targetId = inlineArtifact.id;
+      inlineManualRefreshId = targetId;
+      try {
+        const result = await selectInlineArtifact(inlineArtifact, { force: true, notifyServer: true, throwOnError: true, reportError: false });
+        if (inlineArtifact?.id === targetId && shell.isConnected) notifyRefreshResult(result);
+      } catch (err) {
+        if (inlineArtifact?.id === targetId && shell.isConnected) notifyRefreshResult(null, err);
+      } finally {
+        if (inlineManualRefreshId === targetId) inlineManualRefreshId = null;
+      }
     };
     const inlineCopyBtn = shell.querySelector('.inline-copy-path-btn');
     inlineCopyBtn.onclick = () => {
-      if (inlineArtifact) void copyText(inlineArtifact.path || inlineArtifact.name || '', '파일 경로를 복사했습니다.', inlineCopyBtn);
+      if (inlineArtifact) void copyArtifactPath(inlineArtifact, inlineCopyBtn);
     };
     shell.querySelector('.pin-preview-btn').onclick = () => {
       if (inlineArtifact) void setPinned(inlineArtifact, { force: false, notifyServer: true });
@@ -934,7 +1297,7 @@ export function createThreadReader({
       if (!isUser) {
         const copyBtn = document.createElement('button');
         copyBtn.type = 'button';
-        copyBtn.className = 'copy-btn';
+        copyBtn.className = 'copy-btn ghost-btn';
         copyBtn.dataset.markdownCopy = '';
         copyBtn.textContent = '마크다운 원문 복사';
         copyBtn.onclick = () => void copyText(msg.text || '', '응답 원문을 복사했습니다.', copyBtn);
@@ -964,17 +1327,27 @@ export function createThreadReader({
     shell.className = 'inline-preview-shell';
     shell.innerHTML = `
       <div class="inline-preview-bar">
-        <span class="inline-preview-title mono">${esc(artifact.path || artifact.name || '')}</span>
+        <button type="button" class="inline-preview-title mono path-trigger" data-file-path="${esc(artifact.path || '')}" title="우클릭하거나 눌러 파일 메뉴 열기">${esc(artifact.path || artifact.name || '')}</button>
         <div class="inline-preview-actions">
-          <button type="button" class="copy-btn pin-preview-btn">옆에 고정</button>
-          <a class="copy-btn inline-external-link" target="_blank" rel="noopener">새 창</a>
-          <button type="button" class="copy-btn inline-refresh-btn">새로고침</button>
-          <button type="button" class="copy-btn inline-copy-path-btn">경로 복사</button>
-          <button type="button" class="copy-btn file-close-btn">닫기</button>
+          <button type="button" class="copy-btn ghost-btn pin-preview-btn">옆에 고정</button>
+          <a class="copy-btn ghost-btn inline-external-link" target="_blank" rel="noopener">새 창</a>
+          <button type="button" class="copy-btn ghost-btn inline-refresh-btn">새로고침</button>
+          <button type="button" class="copy-btn ghost-btn inline-copy-path-btn">경로 복사</button>
+          <span class="toolbar-sep" aria-hidden="true"></span>
+          <button type="button" class="copy-btn ghost-btn file-close-btn">닫기</button>
         </div>
       </div>
       <div class="preview-box" id="preview"></div>
     `;
+    const standaloneTitleTrigger = shell.querySelector('.inline-preview-title');
+    standaloneTitleTrigger.onclick = event => {
+      if (!standaloneFile?.path) return;
+      onOpenFileMenu?.({
+        target: { projectId: standaloneFile.projectId, path: standaloneFile.path },
+        anchorEl: standaloneTitleTrigger,
+        byKeyboard: event.detail === 0,
+      });
+    };
     const href = safeURL(artifact.url);
     const extLink = shell.querySelector('.inline-external-link');
     if (href) extLink.href = href;
@@ -984,14 +1357,27 @@ export function createThreadReader({
     closeBtn.onclick = () => onCloseFile?.();
     shell.querySelector('.pin-preview-btn').onclick = () => { void setPinned(artifact, { force: false, notifyServer: false }); };
     shell.querySelector('.inline-refresh-btn').onclick = async () => {
-      const refreshed = await openAndSyncArtifact(standaloneFile);
-      standaloneFile = refreshed;
-      standaloneRenderedKey = '';
-      await renderArtifactInto(shell.querySelector('.preview-box'), refreshed, { force: true, controllerRef: standaloneCtrlHolder });
+      if (!standaloneFile) return;
+      const ticket = ++standaloneOpenTicket;
+      const targetId = standaloneFile.id;
+      try {
+        const refreshed = await openAndSyncArtifact(standaloneFile, { throwOnError: true });
+        if (ticket !== standaloneOpenTicket || standaloneFile?.id !== targetId || !shell.isConnected) return;
+        standaloneFile = refreshed;
+        standaloneRenderedKey = '';
+        const result = await renderArtifactInto(shell.querySelector('.preview-box'), refreshed, {
+          force: true,
+          controllerRef: standaloneCtrlHolder,
+          reportError: false,
+        });
+        if (ticket === standaloneOpenTicket && standaloneFile?.id === targetId && shell.isConnected) notifyRefreshResult(result);
+      } catch (err) {
+        if (ticket === standaloneOpenTicket && standaloneFile?.id === targetId && shell.isConnected) notifyRefreshResult(null, err);
+      }
     };
     const standaloneCopyBtn = shell.querySelector('.inline-copy-path-btn');
     standaloneCopyBtn.onclick = () => {
-      void copyText(standaloneFile?.path || standaloneFile?.name || '', '파일 경로를 복사했습니다.', standaloneCopyBtn);
+      void copyArtifactPath(standaloneFile, standaloneCopyBtn);
     };
     bodyEl.replaceChildren(shell);
     standaloneRenderedKey = `${artifact.id}:${artifact.version || ''}`;
@@ -1008,9 +1394,13 @@ export function createThreadReader({
       return;
     }
     if (!detail?.thread) {
-      renderedSignature = 'empty';
-      activeProseEl = null;
-      bodyEl.innerHTML = `<p class="empty">${(stateRef?.threads?.size || 0) ? '왼쪽 목록에서 지시를 선택하세요.' : 'Pi 콘솔에 지시하면 여기에 나타납니다'}</p>`;
+      const emptyText = (stateRef?.threads?.size || 0) ? '왼쪽 목록에서 지시를 선택하세요.' : 'Pi 콘솔에 지시하면 여기에 나타납니다';
+      const emptySig = `empty:${emptyText}`;
+      if (renderedSignature !== emptySig) {
+        renderedSignature = emptySig;
+        activeProseEl = null;
+        bodyEl.innerHTML = `<p class="empty">${emptyText}</p>`;
+      }
       return;
     }
     const p = activeParticipant();
@@ -1098,11 +1488,16 @@ export function createThreadReader({
         syncResponseParts(activeProseEl, p);
       }
     }
-    if (atBottom) bodyEl.scrollTop = bodyEl.scrollHeight;
+    if (atBottom && !document.querySelector('#file-menu:not([hidden])')) bodyEl.scrollTop = bodyEl.scrollHeight;
   }
 
   return {
     setDetail(nextDetail, state) {
+      if (streamTimer) {
+        clearTimeout(streamTimer);
+        streamTimer = null;
+      }
+      standaloneOpenTicket += 1;
       standaloneFile = null;
       standaloneReturnScroll = null;
       standaloneController?.abort();
@@ -1111,6 +1506,7 @@ export function createThreadReader({
       detailSeq = typeof nextDetail?.seq === 'number' ? nextDetail.seq : null;
       stateRef = state;
       if (prevThreadId !== nextDetail?.thread?.id) {
+        inlineOpenTicket += 1;
         inlineArtifact = null;
         inlineRenderedKey = '';
         convVisibleCount = CONV_STEP;
@@ -1132,6 +1528,11 @@ export function createThreadReader({
       openStandalone(artifact);
     },
 
+    pinArtifact(artifact, state) {
+      if (state) stateRef = state;
+      return setPinned(artifact, { force: false, notifyServer: false });
+    },
+
     isShowingStandaloneFile() {
       return Boolean(standaloneFile);
     },
@@ -1142,6 +1543,7 @@ export function createThreadReader({
 
     closeStandaloneFile(state) {
       if (!standaloneFile) return;
+      standaloneOpenTicket += 1;
       standaloneFile = null;
       standaloneController?.abort();
       stateRef = state;
@@ -1210,7 +1612,11 @@ export function createThreadReader({
       for (const p of targets) {
         p.events ??= [];
         p.events.push(event);
-        p.toolCount = toolGroups(p.events).size;
+        p._toolGroupCount = toolGroups(p.events).size;
+        p._toolGroupCountLen = p.events.length;
+        // 서버가 events를 300건으로 자른 경우에도 전체 toolCount가 줄어들지 않게 유지한다.
+        const prevCount = Number(p.toolCount) || 0;
+        p.toolCount = Math.max(prevCount + (event.type === 'tool_start' ? 1 : 0), p._toolGroupCount);
       }
       renderHeader();
       if (stateRef?.tab === 'tools' && !standaloneFile) renderBody();
@@ -1305,7 +1711,10 @@ export function createThreadReader({
 
       if (inlineArtifact && inlineArtifact.id === artifact.id && inlineArtifact.version !== artifact.version) {
         inlineArtifact = artifact;
-        if (stateRef?.tab === 'artifacts' && !standaloneFile) {
+        // 동일 파일의 수동 새로고침이 진행 중이면 SSE 자동 갱신이 그 티켓을 가로채지 않게 양보한다.
+        if (inlineManualRefreshId === artifact.id) {
+          inlineRenderedKey = '';
+        } else if (stateRef?.tab === 'artifacts' && !standaloneFile) {
           void selectInlineArtifact(artifact, { force: false, notifyServer: false });
         } else {
           inlineRenderedKey = '';
@@ -1313,7 +1722,12 @@ export function createThreadReader({
       }
 
       if (pinnedArtifact && pinnedArtifact.id === artifact.id && pinnedArtifact.version !== artifact.version) {
-        void setPinned(artifact, { force: false, notifyServer: false });
+        if (pinnedManualRefreshId === artifact.id) {
+          pinnedArtifact = artifact;
+          pinnedRenderedKey = '';
+        } else {
+          void setPinned(artifact, { force: false, notifyServer: false });
+        }
       }
 
       if (standaloneFile && standaloneFile.id === artifact.id && standaloneFile.version !== artifact.version) {
@@ -1336,6 +1750,10 @@ export function createThreadReader({
     },
 
     dispose() {
+      disposed = true;
+      clearTabSlide();
+      tabsResizeObserver?.disconnect();
+      tabsEl?.removeEventListener('transitionend', onTabTransitionEnd);
       if (streamTimer) clearTimeout(streamTimer);
       inlineController?.abort();
       pinnedController?.abort();

@@ -1,11 +1,10 @@
 $ErrorActionPreference='Stop'
 $root=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-$library=[IO.Path]::GetFullPath((Join-Path $root '..\..\..'))
-$widget=Join-Path $library 'projects\ADE-next'
+$widget=[IO.Path]::GetFullPath((Join-Path $root '..'))
 $entry=Join-Path $root 'scripts\Apply-PiWidget.ps1'
 $compat=Join-Path $widget 'Deploy-AdeIntegration.ps1'
-$exe=Join-Path $widget 'app\AdeNext.exe'
-$before=(Get-FileHash -LiteralPath (Join-Path $widget 'app\AdeNext.dll')).Hash
+$exe=Join-Path $widget 'app\AdeBlue.exe'
+$before=(Get-FileHash -LiteralPath (Join-Path $widget 'app\AdeBlue.dll')).Hash
 $pwsh=(Get-Process -Id $PID).Path
 foreach($file in @($entry,$compat)){
  $output=& $pwsh -NoProfile -File $file
@@ -15,5 +14,5 @@ foreach($file in @($entry,$compat)){
 }
 & $pwsh -NoProfile -File $entry -ExpectedPid 1 2>$null | Out-Null
 if($LASTEXITCODE -eq 0){throw 'Incorrect PID was accepted'}
-if((Get-FileHash -LiteralPath (Join-Path $widget 'app\AdeNext.dll')).Hash -ne $before){throw 'Dry run changed the active executable'}
+if((Get-FileHash -LiteralPath (Join-Path $widget 'app\AdeBlue.dll')).Hash -ne $before){throw 'Dry run changed the active executable'}
 Write-Output 'Current widget entry and compatibility dry runs passed; incorrect PID rejected; active DLL unchanged.'

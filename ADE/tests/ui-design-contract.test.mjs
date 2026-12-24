@@ -3,6 +3,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  DEFAULT_THEME_PATH,
+  parseOklchWithGamut,
+  syncDesignCssText,
+} from '../scripts/Sync-ThemeTokens.mjs';
 
 const ADE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC_DIR = path.join(ADE_ROOT, 'public');
@@ -83,4 +88,55 @@ test('markdown.js sanitizes rendered HTML with DOMPurify and does not auto-load 
   assert.match(md, /DOMPurify\.sanitize\(/, 'markdown.js must call DOMPurify.sanitize');
   const rendererBlock = md.match(/renderer\s*:\s*\{([\s\S]*?)\}\s*\}/)?.[1] ?? '';
   assert.doesNotMatch(rendererBlock, /<img\b/i, 'markdown image renderer must not auto-fetch remote <img> tags');
+});
+
+test('design.css OKLCH tokens stay inside sRGB gamut (dC <= 0.002) and enforce 4px/8px concentric radii across surfaces', () => {
+  const designCss = stripCssComments(fs.readFileSync(path.join(PUBLIC_DIR, 'design.css'), 'utf8'));
+  const debugCss = stripCssComments(fs.readFileSync(path.join(PUBLIC_DIR, 'debug.css'), 'utf8'));
+
+  const literals = [...designCss.matchAll(/oklch\([^)]+\)/g)].map(m => m[0]);
+  assert.ok(literals.length >= 40, `expected >= 40 oklch() literals in design.css, found ${literals.length}`);
+  const clipped = [];
+  for (const literal of literals) {
+    const parsed = parseOklchWithGamut(literal);
+    if (parsed.deltaC > 0.002) clipped.push(`${literal} (dC=${parsed.deltaC.toFixed(4)})`);
+  }
+  assert.deepEqual(clipped, [], `design.css contains sRGB gamut-clipped oklch() literals: ${clipped.join(', ')}`);
+
+  assert.match(designCss, /--r-sm\s*:\s*4px\s*;/);
+  assert.match(designCss, /--r-md\s*:\s*4px\s*;/);
+  assert.match(designCss, /--r-lg\s*:\s*8px\s*;/);
+  assert.doesNotMatch(designCss, /conic-gradient\(/, 'scroll-cue must use Smoothstep scrim without conic-gradient triangle');
+  assert.doesNotMatch(debugCss, /border-radius\s*:\s*(?!0\b)\d+(?:\.\d+)?px\s*;/, 'debug.css must use design.css radius tokens instead of hardcoded pixel radii');
+});
+
+test('design.css generated blocks stay in sync with ADE-Blue/theme.json v2 and Sync-ThemeTokens is idempotent', () => {
+  const rawCss = fs.readFileSync(path.join(PUBLIC_DIR, 'design.css'), 'utf8');
+  const normalizedCss = rawCss.replace(/\r\n/g, '\n');
+
+  assert.ok(normalizedCss.includes('BEGIN GENERATED: theme.json v2 dark'), 'design.css must include dark SSOT marker');
+  assert.ok(normalizedCss.includes('BEGIN GENERATED: theme.json v2 light'), 'design.css must include light SSOT marker');
+
+  // Standalone ADE checkouts without parent ../theme.json retain marker integrity and bypass parent-file drift checks.
+  if (!fs.existsSync(DEFAULT_THEME_PATH)) return;
+
+  const theme = JSON.parse(fs.readFileSync(DEFAULT_THEME_PATH, 'utf8').replace(/^\uFEFF/, ''));
+  const syncedOnce = syncDesignCssText(normalizedCss, theme);
+  assert.equal(syncedOnce, normalizedCss, 'design.css drifted from theme.json v2; run `npm run theme:sync`');
+  const syncedTwice = syncDesignCssText(syncedOnce, theme);
+  assert.equal(syncedTwice, syncedOnce, 'Sync-ThemeTokens must be idempotent across repeated runs');
+
+  // Guard every literal oklch() authored inside theme.json v2 against sRGB clipping (dC <= 0.002).
+  const walk = (obj, prefix) => {
+    for (const [k, v] of Object.entries(obj || {})) {
+      const label = prefix ? `${prefix}.${k}` : k;
+      if (typeof v === 'string' && v.trim().startsWith('oklch(')) {
+        const parsed = parseOklchWithGamut(v);
+        assert.ok(parsed.deltaC <= 0.002, `theme.json ${label} clips sRGB gamut (dC=${parsed.deltaC.toFixed(4)})`);
+      } else if (v && typeof v === 'object') {
+        walk(v, label);
+      }
+    }
+  };
+  walk(theme, '');
 });

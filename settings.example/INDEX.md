@@ -15,7 +15,7 @@ Rename-Item settings\.env.example .env
 | [.env.example](.env.example) | API 키와 클라우드 자격 증명. `settings/.env`로 이름을 바꿔 사용합니다 |
 | [priorities.example.json](priorities.example.json) | 할 일 파일 예시. 로컬 경로가 없어 어느 PC에서나 `widget.todo.source`에 그대로 지정해 테스트할 수 있습니다(`Install.ps1`은 `settings/`로 복사하지 않습니다) |
 | [mcp-config.toml](mcp-config.toml) | ADE에 연결할 MCP 서버 목록. `settings/`에 두면 런타임 폴더의 파일보다 우선해 읽습니다. 없으면 MCP 서버 0개로 시작합니다 |
-| `models.json`(예시 없음) | 로컬·호환 엔드포인트 및 Pi 내장 목록에 없는 모델 정의. 형식과 예시는 [로컬 모델](../안내/연결/로컬%20모델.md)을 참고하세요. 폴더째 복사했을 때 존재하지 않는 서버가 연결로 잡히지 않도록 예시 파일은 두지 않습니다 |
+| `models.json`(예시 없음) | 로컬·호환 엔드포인트 및 Pi 내장 목록에 없는 모델 정의(예: Pi 1.11.0의 `google-vertex`에 없는 `gemini-helium`). 형식과 예시는 [로컬 모델](../안내/연결/로컬%20모델.md)을 참고하세요. 폴더째 복사했을 때 존재하지 않는 서버가 연결로 잡히지 않도록 예시 파일은 두지 않습니다 |
 | `todo-connector.json`(예시 없음) | 할 일 커넥터 Worker의 주소와 쓰기 키. [Deploy-TodoConnector.ps1](../todo-connector/Deploy-TodoConnector.ps1)이 만듭니다 |
 | `egress-hub.json`, `vertex-routes.json`, `vertex-endpoint.json`(예시 없음) | 선택 기능용 설정 파일. `settings/`에 있으면 런타임 폴더의 파일보다 우선합니다([선택 기능](../안내/연결/선택%20기능.md)) |
 
@@ -34,12 +34,12 @@ Rename-Item settings\.env.example .env
 | `projects.notes` | 시스템 프롬프트에 포함할 작업 공간 설명 한 단락 | 비움 |
 | `projects.indexSkip` | 프롬프트의 프로젝트 폴더 목록에서 제외할 폴더 이름(`node_modules`, `.git`, `.env` 등은 항상 제외) | 비움 |
 | `widget.font` | 위젯 글꼴 이름. 설치되어 있지 않으면 맑은 고딕을 사용합니다 | 비움 (Noto Sans KR, 없으면 맑은 고딕) |
-| `widget.monitor` | 위젯을 표시할 모니터. `"primary"`(주 모니터), 번호(`2`는 `\\.\DISPLAY2`), 또는 장치 이름을 받습니다. 없는 모니터를 적으면 주 모니터에 표시합니다. 장치 이름은 `app\AdeNext.exe --print-settings`의 `screens`에서 확인할 수 있으며, 변경 후 위젯을 다시 시작해야 적용됩니다 | `primary` |
+| `widget.monitor` | 위젯을 표시할 모니터. `"primary"`(주 모니터), 번호(`2`는 `\\.\DISPLAY2`), 또는 장치 이름을 받습니다. 없는 모니터를 적으면 주 모니터에 표시합니다. 장치 이름은 `app\AdeBlue.exe --print-settings`의 `screens`에서 확인할 수 있으며, 변경 후 위젯을 다시 시작해야 적용됩니다 | `primary` |
 | `widget.todo.source` | '오늘의 할 일' JSON 파일 경로. 비우면 할 일 영역을 표시하지 않습니다([할 일 형식](../안내/할%20일%20형식.md)) | 비움 |
-| `widget.todo.model` | 선택. 자동 할 일 갱신(`Refresh-Todo.ps1`)이 사용할 모델 ID | `gemini-4-hydrogen` |
-| `widget.todo.thinkingLevel` | 선택. 자동 할 일 갱신의 추론 수준(`low`·`medium`·`high`·`xhigh`) | `medium` |
+| `widget.todo.model` | 선택. 자동 할 일 갱신(`Refresh-Todo.ps1`)이 사용할 모델 ID | `gemini-helium` |
+| `widget.todo.thinkingLevel` | 선택. 자동 할 일 갱신의 추론 수준(`low`·`medium`·`high`·`xhigh`) | `high` |
 | `widget.todo.maxAgeDays` | 선택. 자동 할 일 갱신이 훑을 최근 세션 일수 | `14` |
-| `widget.todo.cloudFolder` | 선택. Claude(Duet 등)가 읽도록 할 일 사본(`ADE Next 할 일.json`, `.md`)을 내보낼 동기화 폴더(예: Google Drive for desktop의 `G:/내 드라이브/ADE Next`). 폴더의 상위가 없으면(동기화 앱이 꺼짐) 쓰지 않습니다([Claude에서 읽기](../안내/할%20일%20형식.md#claude에서-읽기)) | 비움 (내보내지 않음) |
+| `widget.todo.cloudFolder` | 선택. Claude(Duet 등)가 읽도록 할 일 사본(`ADE Blue 할 일.json`, `.md`)을 내보낼 동기화 폴더(예: Google Drive for desktop의 `G:/내 드라이브/ADE Blue`). 폴더의 상위가 없으면(동기화 앱이 꺼짐) 쓰지 않습니다([Claude에서 읽기](../안내/할%20일%20형식.md#claude에서-읽기)) | 비움 (내보내지 않음) |
 | `widget.usage` | 사용량 막대 목록. 항목마다 `id`(`data/usage-<id>.json`), `label`(표시 이름), 선택 `link`(클릭 시 열 URL)를 적습니다. 비우면 사용량 영역을 표시하지 않습니다 | 비움 |
 | `widget.taskbar` | 작업 표시줄 상시 사용량 위젯 설정(`enabled`, `position`: `"left"` 또는 `"right"`, `offset`: 0~2000 논리 픽셀). 다른 작업 표시줄 위젯·앱 아이콘·시스템 트레이와 겹치지 않는 빈 구간에 자동 배치됩니다 | 켜짐, `"left"`, `0` |
 

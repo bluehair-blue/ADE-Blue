@@ -225,6 +225,18 @@ test('an instruction that names an ADE tool or is a continuation skips AGY 3p wh
  assert.equal(w.routes().at(-1)[1],'Claude CLI 오류 · 기존 연결 사용 → Claude 연결');
 });
 
+test('Opus and Sonnet 5.6 answer from Claude CLI first and, when it fails, go straight to the Pi session without an AGY stage',async t=>{
+ for(const [model,thinking] of [['claude-sonnet-5-6','medium'],['claude-opus-5-6','high'],['claude-opus-5-6','xhigh']]){
+  const w=anthropicWorker(t,{model,thinking,cliTurns:[{text:'CLI의 답',sessionId:'11111111-1111-1111-1111-111111111111'},()=>{throw new Error('Hit your usage limit (429)');}]});
+  assert.equal((await w.run({runId:'r1',taskId:'t1',message:'작업'})).completion.data.text,'CLI의 답');
+  assert.deepEqual(w.routes(),[['claude-cli',`Claude CLI 구독 · ${model}`]]);
+  const handedOff=await w.run({runId:'r2',taskId:'t2',message:'다음 작업'});
+  assert.equal(handedOff.completion,undefined,'paid API fallback is allowed');assert.ok(handedOff.message.endsWith('다음 작업'));
+  assert.equal(w.cliRuns.length,2);assert.equal(w.agyRuns.length,0);assert.equal(w.probes.length,0);assert.deepEqual(w.refreshes,[]);
+  const [via,label]=w.routes().at(-1);assert.equal(via,'connection');assert.match(label,/^Claude CLI 한도 소진 · 기존 연결 사용 · .+에 다시 확인 → Claude 연결$/);
+ }
+});
+
 test('Fable at xhigh never goes to AGY 3p and blocks paid API, while Opus/Sonnet 5.5 use Claude CLI first and fall back to AGY 3p on failure',async t=>{
  const w=anthropicWorker(t,{model:'claude-fable-5-2',thinking:'xhigh',cliTurns:[()=>{throw new Error('Hit your usage limit (429)');}]});
  const outcome=await w.run({runId:'r1',taskId:'t1',message:'고난도 설계 검토'});

@@ -5,7 +5,7 @@ using System.Text.Json;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 
-namespace AdeNext;
+namespace AdeBlue;
 
 sealed partial class AgentMonitor
 {
@@ -14,7 +14,7 @@ sealed partial class AgentMonitor
     Task<CoreWebView2Environment>? profile;
     Task<CoreWebView2Environment> Profile(){
         if(profile?.IsFaulted==true || profile?.IsCanceled==true)profile=null;
-        return profile??=CoreWebView2Environment.CreateAsync(null,Path.Combine(root,"data","monitor-webview"));
+        return profile??=CoreWebView2Environment.CreateAsync(null,profileDirectory??Path.Combine(root,"data","monitor-webview"));
     }
     internal void ShowNotice(string text){notice.Text=text+"   ×";notice.Visible=true;notice.BringToFront();}
     static string? Field(JsonElement item,string key)=>item.TryGetProperty(key,out var v)&&v.ValueKind==JsonValueKind.String?v.GetString():null;
@@ -78,6 +78,7 @@ sealed partial class AgentMonitor
                     throw new InvalidOperationException("실행 중인 ADE 서버가 이전 버전입니다. ADE 서버를 재시작한 뒤 다시 시도하세요.");
             }
             await EnsureBrowserAsync();
+            if(IsDisposed||!browserReady)return;
             currentAddress=resumeTarget.Address;
             if(loadedUiRevision=="")loadedUiRevision=MonitorTarget.UiRevision(resumeTarget.ServerRoot);
             WatchUi(resumeTarget.ServerRoot);
@@ -122,13 +123,14 @@ sealed partial class AgentMonitor
             query.Add("follow=pi");
             if(!string.IsNullOrWhiteSpace(resolvedProject))query.Add("project="+Uri.EscapeDataString(resolvedProject));
             if(!string.IsNullOrWhiteSpace(convKey))query.Add("session="+Uri.EscapeDataString(convKey));
+            else if(freshSession)query.Add("fresh=1");
             var resumeUrl=new Uri(resumeTarget.Address+"/monitor.html?"+string.Join("&",query));
 
             pendingPiSurface=false;
             routedToTarget=true;
             if(browser.Source?.AbsoluteUri==resumeUrl.AbsoluteUri)browser.Reload();
             else browser.Source=resumeUrl;
-            Text="ADE Next · 관제";
+            Text="ADE Blue · 관제";
             if(freshSession&&!string.IsNullOrWhiteSpace(resumeMessage))ShowNotice(resumeMessage);
             return;
         }
@@ -165,6 +167,7 @@ sealed partial class AgentMonitor
             $"Boolean(document.querySelector('{MonitorSelectors.ProjectName}') && new URLSearchParams(location.search).get('project')==="+JsonSerializer.Serialize(project)+")";
         pendingPiSurface=false;
         await EnsureBrowserAsync();
+        if(IsDisposed||!browserReady)return;
         currentAddress=target.Address;
         if(loadedUiRevision=="")loadedUiRevision=MonitorTarget.UiRevision(target.ServerRoot);
         WatchUi(target.ServerRoot);
@@ -176,6 +179,6 @@ sealed partial class AgentMonitor
             else browser.Source=url;
             await WaitForPage(browser,ready);
         }
-        TargetTitle=title;Display();Text="ADE Next · 관제";
+        TargetTitle=title;Display();Text="ADE Blue · 관제";
     }
 }

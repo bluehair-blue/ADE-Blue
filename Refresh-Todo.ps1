@@ -17,7 +17,7 @@ try {
 } finally {
     $sha.Dispose()
 }
-$lock = [Threading.Mutex]::new($false, ('Local\AdeNext-TodoRefresh-' + $key.Substring(0, 24)))
+$lock = [Threading.Mutex]::new($false, ('Local\AdeBlue-TodoRefresh-' + $key.Substring(0, 24)))
 $acquired = $false
 try {
     try { $acquired = $lock.WaitOne(0) } catch [Threading.AbandonedMutexException] { $acquired = $true }

@@ -16,4 +16,4 @@ if ($testProcess) {
 if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
 [pscustomobject]@{ TestProcessRunning = [bool](Get-Process -Id $info.pid -ErrorAction SilentlyContinue); TestDirectoryPresent = (Test-Path -LiteralPath $target) }
 . (Join-Path $PSScriptRoot '..\..\Settings.ps1')
-Invoke-RestMethod ('http://127.0.0.1:'+(Get-AdeNextSettings).port+'/api/health')
+Invoke-RestMethod ('http://127.0.0.1:'+(Get-AdeBlueSettings).port+'/api/health')

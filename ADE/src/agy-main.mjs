@@ -13,8 +13,11 @@ import {
   agy3pThinking,
   agy3pUsageGate,
   agyBlockedUntil,
+  agyFallbackBlockedError,
+  agyFallbackBlockedLabel,
   agyFallbackLabel,
   agyModelId,
+  agyPaidFallbackBlocked,
   agyQuotaGroup,
   agyWeeklyReserveBlock,
   ensureAgyUsage,
@@ -685,6 +688,7 @@ export function installAgyMain({
   let lastPersistedSessionId = null;
   let suppressPersistedResume = false;
   let pendingReset = false;
+  const blockedMessages = new WeakSet();
 
   const hasPendingDetached = () => (bridge?.pendingDetached?.()?.length ?? 0) > 0;
 
@@ -692,6 +696,20 @@ export function installAgyMain({
     if (!enabled || disposed) return { ok: false, reason: 'disabled' };
     const model = agent.state.model;
     const requestedThinkingLevel = agent.state.thinkingLevel || 'high';
+    if (agyPaidFallbackBlocked({ enabled: true, provider: model?.provider, model: model?.id, thinking: requestedThinkingLevel })) {
+      return {
+        ok: false,
+        reason: 'blocked',
+        modelId: model?.id,
+        thinkingLevel: requestedThinkingLevel,
+        result: {
+          status: 'blocked',
+          model: model?.id,
+          thinking: requestedThinkingLevel,
+          message: agyFallbackBlockedError({ model: model?.id, thinking: requestedThinkingLevel }),
+        },
+      };
+    }
     const target = resolveAgyMainTarget(model, requestedThinkingLevel);
     if (!target) return { ok: false, reason: 'skipped' };
     const executable = exe();
@@ -774,7 +792,11 @@ export function installAgyMain({
   }
 
   const unregisterWrapper = policy.registerWrapper({
-    isActiveForNextTurn: () => isEligible().ok,
+    // 차단 상태도 활성으로 보고해 턴 진입 전 Pi 사전 자동 압축(_runAutoCompaction)이 Vertex로 새지 않게 막는다.
+    isActiveForNextTurn: () => {
+      const check = isEligible();
+      return check.ok || check.reason === 'blocked';
+    },
     onReset: reason => resetSession(reason),
   });
 
@@ -833,6 +855,43 @@ export function installAgyMain({
 
   let currentUpdateHandler = null;
   let currentGuardBlockHandler = null;
+
+  async function emitBlockedTurn(messages, reason, { appendUserMessages = true } = {}) {
+    const model = agent.state.model;
+    const thinking = reason?.thinking || agent.state.thinkingLevel || 'high';
+    const label = agyFallbackBlockedLabel({ thinking });
+    const errorMessage = reason?.message || agyFallbackBlockedError({ model: model?.id, thinking });
+    onStatus(label);
+    trace('agy_main.fallback_blocked', { status: 'blocked', provider: model?.provider, model: model?.id, thinking, message: errorMessage }, 'warn');
+    await agent.runWithLifecycle(async () => {
+      await agent.processEvents({ type: 'agent_start' });
+      await agent.processEvents({ type: 'turn_start' });
+      if (appendUserMessages) {
+        for (const msg of messages) {
+          if (msg && typeof msg === 'object') blockedMessages.add(msg);
+          await agent.processEvents({ type: 'message_start', message: msg });
+          await agent.processEvents({ type: 'message_end', message: msg });
+        }
+      }
+      const assistantMessage = {
+        role: 'assistant',
+        content: [{ type: 'text', text: '' }],
+        api: model?.api || 'google-vertex',
+        provider: model?.provider || 'google-vertex',
+        model: model?.id || 'gemini',
+        usage: zeroPiUsage(),
+        stopReason: 'error',
+        errorMessage,
+        timestamp: Date.now(),
+      };
+      blockedMessages.add(assistantMessage);
+      policy.markCliMessage(assistantMessage);
+      await agent.processEvents({ type: 'message_start', message: assistantMessage });
+      await agent.processEvents({ type: 'message_end', message: assistantMessage });
+      await agent.processEvents({ type: 'turn_end', message: assistantMessage, toolResults: [] });
+      await agent.processEvents({ type: 'agent_end', messages: [assistantMessage] });
+    });
+  }
 
   async function runTurnWithAgy(messages, check, runOptions = {}) {
     const appendUserMessages = runOptions.appendUserMessages !== false;
@@ -1213,20 +1272,21 @@ export function installAgyMain({
           trace('agy_main.session_resumed', { sessionId: acp.sessionId });
         }
         const turnParts = [];
+        const withoutBlocked = list => list.filter(m => !blockedMessages.has(m));
         if (resumedNow) {
           // 재개된 AGY 세션 이후에 네이티브 폴백 턴이 끼어 있었다면 그 뒤의 누락 턴만 이어 붙인다.
           if (resumeCandidate.syncedTimestamp !== null) {
             const tsIdx = priorMessages.findLastIndex(m => m?.timestamp === resumeCandidate.syncedTimestamp);
             if (tsIdx >= 0 && tsIdx + 1 < priorMessages.length) {
-              const missed = buildPriorContextPreface(priorMessages.slice(tsIdx + 1), { header: 'Conversation turns handled outside AGY since your last reply:' });
+              const missed = buildPriorContextPreface(withoutBlocked(priorMessages.slice(tsIdx + 1)), { header: 'Conversation turns handled outside AGY since your last reply:' });
               if (missed) turnParts.push(missed);
             }
           }
         } else if (!agySessionHasContext || hasExternalTail) {
           // 살아 있는 AGY 세션으로 폴백·모델 전환·외부 CLI 턴 뒤 복귀할 때는 세션을 리셋하지 않고 빠진 턴만 이어 붙인다.
           const prior = syncedIndex >= 0
-            ? buildPriorContextPreface(priorMessages.slice(syncedIndex + 1), { header: 'Conversation turns handled outside AGY since your last reply:' })
-            : buildPriorContextPreface(priorMessages);
+            ? buildPriorContextPreface(withoutBlocked(priorMessages.slice(syncedIndex + 1)), { header: 'Conversation turns handled outside AGY since your last reply:' })
+            : buildPriorContextPreface(withoutBlocked(priorMessages));
           if (prior) turnParts.push(prior);
         }
         const extra = getTurnPreface();
@@ -1395,6 +1455,12 @@ export function installAgyMain({
   agent.runPromptMessages = async (messages, options = {}) => {
     const check = await verify3pUsageIfNeeded(isEligible());
     if (!check.ok) {
+      if (check.reason === 'blocked') {
+        agySessionHasContext = false;
+        pendingDetachedPreface = '';
+        await emitBlockedTurn(messages, check.result, { appendUserMessages: true });
+        return { handled: true };
+      }
       if (check.result) onStatus(agyFallbackLabel(check.result));
       else if (check.reason === 'missing') onStatus('AGY 실행 파일 없음 · 기존 연결 사용');
       else if (agent.state.model?.provider !== 'anthropic') onStatus(undefined);
@@ -1409,6 +1475,11 @@ export function installAgyMain({
   agent.runContinuation = async () => {
     const last = agent.state.messages.at(-1);
     const check = await verify3pUsageIfNeeded(isEligible());
+    if (!check.ok && check.reason === 'blocked') {
+      agySessionHasContext = false;
+      await emitBlockedTurn(last ? [last] : [], check.result, { appendUserMessages: false });
+      return { handled: true };
+    }
     // /triad의 beforeSettle 알림(custom 메시지) 등 AGY 세션에서 이어가야 하는 연속 턴은 같은 AGY ACP 세션으로 보낸다.
     if (!check.ok || !agySessionHasContext || !last || !['user', 'custom'].includes(last.role)) {
       agySessionHasContext = false;
@@ -1442,6 +1513,10 @@ export function installAgyMain({
         if (disposed) return;
         const model = agent.state.model;
         const requestedThinkingLevel = agent.state.thinkingLevel || 'high';
+        if (agyPaidFallbackBlocked({ enabled: true, provider: model?.provider, model: model?.id, thinking: requestedThinkingLevel })) {
+          onStatus(agyFallbackBlockedLabel({ thinking: requestedThinkingLevel }));
+          return;
+        }
         const target = resolveAgyMainTarget(model, requestedThinkingLevel);
         if (!target) return;
         const reserve = agyWeeklyReserveBlock(runtimeDir, { now: now(), reserveRatio, model: target.agyId });

@@ -32,6 +32,9 @@ const TEMP_ISOLATED_PREFIXES = ['ade-agy-', 'ade-todo-', 'ade-acp-', 'ade-v2-', 
 const CLAUDE_WRAPPER_RE = /^\s*(?:<(?:command-name|command-message|command-args|local-command-stdout|local-command-caveat|task-notification|system-reminder)\b[\s\S]*?>[\s\S]*?<\/(?:command-name|command-message|command-args|local-command-stdout|local-command-caveat|task-notification|system-reminder)>\s*)+$/i;
 const AUTOMATED_PREAMBLE_RE = /^(?:\/[a-z_-]+\s+)?(?:You are acting as the read-only Review Secretary|You are running as a delegated worker of the ADE director|너는\s+.{0,40}읽기 전용(?:\s+\S+){0,3}\s*검토)/i;
 
+const MAX_EXTERNAL_PI_PROJECTS = 12;
+const MAX_EXTERNAL_PI_PER_PROJECT = 2;
+
 const EXTRA_SECRET_RE = /\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|ya29\.[A-Za-z0-9._-]{20,})\b/g;
 
 export function sanitizeText(raw) {
@@ -308,6 +311,7 @@ async function collectPiAndAde({ runtimeDir, cutoffMs, cache, nextCache, limitat
   let workers = [];
   let rawTasks = [];
   let workSessions = [];
+  let dbPiConversations = [];
   const adeDbPath = path.join(runtimeDir, 'ade.sqlite');
   if (existsSync(adeDbPath)) {
     let db;
@@ -324,6 +328,14 @@ async function collectPiAndAde({ runtimeDir, cutoffMs, cache, nextCache, limitat
       workers = bodies('workers');
       rawTasks = db.prepare('SELECT body_json FROM tasks ORDER BY seq').all().map(r => JSON.parse(r.body_json));
       workSessions = bodies('runs');
+      try {
+        dbPiConversations = db.prepare(
+          "SELECT native_session_id, owner, project_id, cwd, title, transcript_path, updated_at FROM conversations WHERE store = 'pi'"
+        ).all();
+      } catch {
+        // 구형/테스트 픽스처 SQLite에 conversations 테이블이 없을 수 있다.
+        dbPiConversations = [];
+      }
     } catch (error) {
       const msg = `ADE SQLite 읽기 실패: ${error.message}`;
       limitations.push(msg);
@@ -344,6 +356,22 @@ async function collectPiAndAde({ runtimeDir, cutoffMs, cache, nextCache, limitat
       adeAgySessionIds.add(nativeId);
     }
   }
+
+  const piIndexById = new Map();
+  const upsertPiIndex = entry => {
+    const id = typeof entry?.id === 'string' ? entry.id.trim() : '';
+    if (!id) return;
+    const key = id.toLowerCase();
+    const prev = piIndexById.get(key);
+    if (!prev || String(entry.updatedAt || '') > String(prev.updatedAt || '')) {
+      piIndexById.set(key, {
+        id,
+        projectPath: entry.projectPath || prev?.projectPath || null,
+        title: entry.title || prev?.title || '',
+        updatedAt: entry.updatedAt || prev?.updatedAt || '',
+      });
+    }
+  };
 
   // Pi 메인 세션만 읽는다(위임 워커 대화록은 메인 도구 결과와 아래 tasks/runs로 이미 요약된다).
   const piRoot = path.join(runtimeDir, 'pi');
@@ -370,7 +398,8 @@ async function collectPiAndAde({ runtimeDir, cutoffMs, cache, nextCache, limitat
         if (projectPath) projectPaths.add(projectPath);
         const updatedMs = computeMessageUpdatedMs(extracted.messages, st.mtimeMs);
         const updatedAt = new Date(updatedMs).toISOString();
-        piSessionIndex.push({ id: extracted.id, projectPath, updatedAt });
+        const title = sanitizeText(extracted.messages.find(m => m.role === 'user')?.text || '').slice(0, 100);
+        upsertPiIndex({ id: extracted.id, projectPath, title, updatedAt });
         for (const nativeId of [...(extracted.agySessionIds ?? []), ...(extracted.claudeSessionIds ?? [])]) {
           const aliasKey = String(nativeId).toLowerCase();
           if (!piNativeAliases[aliasKey]) piNativeAliases[aliasKey] = [];
@@ -380,13 +409,33 @@ async function collectPiAndAde({ runtimeDir, cutoffMs, cache, nextCache, limitat
           source: 'Pi',
           id: extracted.id,
           projectPath,
-          title: sanitizeText(extracted.messages.find(m => m.role === 'user')?.text || '').slice(0, 100),
+          title,
           updatedAt,
           lastUserMessageAt: computeLastUserMessageAt(extracted.messages),
           messages: extracted.messages,
         });
       }
     }
+  }
+
+  // 14일 수집 창 밖의 Pi 세션도 서버 isValidPiRow 기준(등록 프로젝트 + 메인 워커 소유 + cwd 일치 + 파일 실존)을 만족하는 행만 색인에 합친다.
+  for (const row of dbPiConversations) {
+    const id = typeof row?.native_session_id === 'string' ? row.native_session_id.trim() : '';
+    const transcriptPath = typeof row?.transcript_path === 'string' ? row.transcript_path.trim() : '';
+    if (!id || !transcriptPath || !existsSync(transcriptPath)) continue;
+    const ownerWorker = workerById.get(row.owner);
+    if (!ownerWorker || ownerWorker.role !== 'main') continue;
+    const project = projects.get(ownerWorker.projectId);
+    const rowCwdKey = normalizePathKey(cleanLocalPath(row.cwd));
+    const projectKey = normalizePathKey(project?.path);
+    if (!project?.path || !rowCwdKey || rowCwdKey !== projectKey) continue;
+    const updatedMs = parseTimestampMs(row.updated_at);
+    const updatedAt = Number.isFinite(updatedMs) ? new Date(updatedMs).toISOString() : '';
+    const title = sanitizeText(row.title || '').slice(0, 100);
+    upsertPiIndex({ id, projectPath: project.path, title, updatedAt });
+  }
+  for (const entry of piIndexById.values()) {
+    piSessionIndex.push(entry);
   }
 
   const keepByAge = (status, ...timestamps) => {
@@ -650,7 +699,7 @@ function decodeSchtasksXml(buffer) {
   return buffer.toString('utf8');
 }
 
-export async function queryTodoSchedulerStatus(taskName = 'ADE Next 오늘의 할 일') {
+export async function queryTodoSchedulerStatus(taskName = 'ADE Blue 오늘의 할 일') {
   if (process.platform !== 'win32') return null;
   try {
     const { stdout } = await execFileAsync('schtasks.exe', ['/Query', '/TN', taskName, '/XML'], {
@@ -674,10 +723,12 @@ export async function collectExternalContext({
   workspaceRoot = null,
   registeredProjects = [],
   priorityProjectPaths = [],
+  piSessionIndex = [],
+  recentPiProjectPaths = [],
   maxAgeDays = DEFAULT_MAX_AGE_DAYS,
   now = Date.now(),
   includeScheduler = true,
-  taskName = 'ADE Next 오늘의 할 일',
+  taskName = 'ADE Blue 오늘의 할 일',
   schedulerQueryImpl = queryTodoSchedulerStatus,
 } = {}) {
   const cutoffIso = new Date(now - maxAgeDays * 86_400_000).toISOString();
@@ -706,10 +757,44 @@ export async function collectExternalContext({
     for (const entry of settled) if (entry) gitActivity.push(entry);
   }
 
+  // 14일 창에 Pi 세션이 없지만 Git·이전 할 일에 등장한 프로젝트는 최근 Pi 세션 메타(최대 2건)만 전달해 로드맵·Git 할 일과 이어지게 한다.
+  const recentPiSet = new Set(recentPiProjectPaths.map(normalizePathKey).filter(Boolean));
+  const candidateProjectKeys = new Set([
+    ...gitActivity.map(g => normalizePathKey(g.projectPath)).filter(Boolean),
+    ...prioritySet,
+  ]);
+  const archivedByProject = new Map();
+  for (const entry of piSessionIndex ?? []) {
+    const key = normalizePathKey(entry?.projectPath);
+    if (!key || recentPiSet.has(key) || !candidateProjectKeys.has(key)) continue;
+    if (!archivedByProject.has(key)) archivedByProject.set(key, []);
+    archivedByProject.get(key).push(entry);
+  }
+  const projectLatestPiSessions = [...archivedByProject.entries()]
+    .map(([key, list]) => {
+      const sorted = [...list].sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')) || String(a.id || '').localeCompare(String(b.id || '')));
+      const latest = sorted[0];
+      const projectMeta = uniqueByPath.get(key);
+      return {
+        project: projectMeta?.name || path.win32.basename(latest.projectPath || key),
+        projectPath: projectMeta?.path || latest.projectPath,
+        latestUpdatedAt: latest.updatedAt || '',
+        sessions: sorted.slice(0, MAX_EXTERNAL_PI_PER_PROJECT).map(s => ({
+          id: s.id,
+          updatedAt: s.updatedAt || '',
+          ...(s.title ? { title: s.title } : {}),
+        })),
+      };
+    })
+    .sort((a, b) => b.latestUpdatedAt.localeCompare(a.latestUpdatedAt) || a.project.localeCompare(b.project))
+    .slice(0, MAX_EXTERNAL_PI_PROJECTS)
+    .map(({ latestUpdatedAt: _ignored, ...rest }) => rest);
+
   const scheduler = includeScheduler ? await schedulerQueryImpl(taskName) : null;
   return {
     roadmapNow,
     gitActivity,
+    ...(projectLatestPiSessions.length > 0 ? { projectLatestPiSessions } : {}),
     scheduler,
   };
 }

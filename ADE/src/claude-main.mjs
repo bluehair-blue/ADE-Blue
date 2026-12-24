@@ -1,5 +1,5 @@
 // Pi 메인(디렉터)에서 Anthropic(Claude) 모델을 선택했을 때 Claude Code CLI 구독을 1차로 실행하고,
-// 주간 잔여량 부족·소진·오류 시 안쪽 AGY CLI 3p(2차) → Pi 네이티브(3차)로 인계한다.
+// 주간 잔여량 부족·소진·오류 시 안쪽 AGY CLI 3p(2차, Opus·Sonnet 5.5만) → Pi 네이티브(3차)로 인계한다.
 // 단, Fable xhigh·max는 AGY 3p도 미지원이므로 유료 Anthropic API로 자동 폴백하지 않고 차단한다.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -221,6 +221,7 @@ export function installClaudeMain({
   let currentPromptHash = '';
   let suppressPersistedResume = false;
   let pendingReset = false;
+  const blockedMessages = new WeakSet();
 
   const isEligible = () => {
     if (!enabled || disposed) return { ok: false, reason: 'disabled' };
@@ -277,8 +278,16 @@ export function installClaudeMain({
     clearSessionState(reason);
   }
 
+  const isBlockedCheck = check => Boolean(
+    !check.ok && check.result && claudeApiFallbackBlocked({ provider: 'anthropic', model: check.modelId, thinking: check.thinkingLevel }),
+  );
+
   const unregisterWrapper = policy.registerWrapper({
-    isActiveForNextTurn: () => isEligible().ok,
+    // Fable xhigh/max 차단 상태도 활성으로 보고해 턴 진입 전 Pi 사전 자동 압축(_runAutoCompaction)이 유료 Anthropic API로 새지 않게 막는다.
+    isActiveForNextTurn: () => {
+      const check = isEligible();
+      return check.ok || isBlockedCheck(check);
+    },
     onReset: reason => resetSession(reason),
   });
 
@@ -294,6 +303,7 @@ export function installClaudeMain({
       await agent.processEvents({ type: 'turn_start' });
       if (appendUserMessages) {
         for (const msg of messages) {
+          if (msg && typeof msg === 'object') blockedMessages.add(msg);
           await agent.processEvents({ type: 'message_start', message: msg });
           await agent.processEvents({ type: 'message_end', message: msg });
         }
@@ -309,6 +319,7 @@ export function installClaudeMain({
         errorMessage,
         timestamp: Date.now(),
       };
+      blockedMessages.add(assistantMessage);
       policy.markCliMessage(assistantMessage);
       await agent.processEvents({ type: 'message_start', message: assistantMessage });
       await agent.processEvents({ type: 'message_end', message: assistantMessage });
@@ -685,13 +696,14 @@ export function installClaudeMain({
         }
         let resumeSessionId = liveSessionId || resumeCandidate?.sessionId || null;
 
+        const withoutBlocked = list => list.filter(m => !blockedMessages.has(m));
         const buildPreface = (resuming) => {
           const parts = [];
           if (resuming && resumeCandidate && !liveSessionId) {
             if (resumeCandidate.syncedTimestamp !== null) {
               const tsIdx = priorMessages.findLastIndex(m => m?.timestamp === resumeCandidate.syncedTimestamp);
               if (tsIdx >= 0 && tsIdx + 1 < priorMessages.length) {
-                const missed = buildCliPriorContextPreface(priorMessages.slice(tsIdx + 1), {
+                const missed = buildCliPriorContextPreface(withoutBlocked(priorMessages.slice(tsIdx + 1)), {
                   harnessName: 'Claude CLI',
                   header: 'Conversation turns handled outside Claude CLI since your last reply:',
                 });
@@ -701,15 +713,15 @@ export function installClaudeMain({
           } else if (resuming && liveSessionId) {
             if (!claudeSessionHasContext || hasExternalTail) {
               const missed = syncedIndex >= 0
-                ? buildCliPriorContextPreface(priorMessages.slice(syncedIndex + 1), {
+                ? buildCliPriorContextPreface(withoutBlocked(priorMessages.slice(syncedIndex + 1)), {
                     harnessName: 'Claude CLI',
                     header: 'Conversation turns handled outside Claude CLI since your last reply:',
                   })
-                : buildCliPriorContextPreface(priorMessages, { harnessName: 'Claude CLI' });
+                : buildCliPriorContextPreface(withoutBlocked(priorMessages), { harnessName: 'Claude CLI' });
               if (missed) parts.push(missed);
             }
           } else {
-            const prior = buildCliPriorContextPreface(priorMessages, { harnessName: 'Claude CLI' });
+            const prior = buildCliPriorContextPreface(withoutBlocked(priorMessages), { harnessName: 'Claude CLI' });
             if (prior) parts.push(prior);
           }
           const extra = getTurnPreface();
@@ -770,6 +782,11 @@ export function installClaudeMain({
         const reason = { status, model: check.modelId, message: error.message, ...(recheckAt ? { recheckAt } : {}) };
         trace('claude_main.error', { status, message: error.message, emittedAssistantOrTool, recheckAt }, 'warn');
         if (claudeApiFallbackBlocked({ provider: 'anthropic', model: check.modelId, thinking: check.thinkingLevel })) {
+          if (!emittedAssistantOrTool) {
+            for (const msg of messagesToEmit) {
+              if (msg && typeof msg === 'object') blockedMessages.add(msg);
+            }
+          }
           await closeUnfinishedTools(true);
           onStatus(claudeFallbackBlockedLabel(reason));
           await endTurn({

@@ -1,7 +1,7 @@
 using System.Diagnostics;
 using System.Text.Json;
 
-namespace AdeNext;
+namespace AdeBlue;
 
 static class LauncherProcessTest
 {

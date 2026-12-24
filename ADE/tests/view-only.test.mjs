@@ -15,7 +15,7 @@ const sourceDir = fileURLToPath(new URL('../src/', import.meta.url));
 const screenFiles = fs.readdirSync(publicDir).filter(name => /\.(js|html)$/.test(name));
 
 test('no screen file calls removed or legacy routes, and all 10 retired frontend modules are gone', () => {
-  const allowedStaticPost = new Set(['/api/projects', '/api/providers/refresh', '/api/artifact/open', '/api/debug/client', '/api/pi/resume']);
+  const allowedStaticPost = new Set(['/api/projects', '/api/providers/refresh', '/api/artifact/open', '/api/debug/client', '/api/pi/resume', '/api/file/inspect', '/api/file/reveal', '/api/file/open-default']);
   const allowedDynamicPost = /^\/api\/threads\/\$\{[^}]+\}\/(read|copy)$/;
   const removed = /\/api\/(team\/main|workers|broadcast|message|tools|triad|intake|pi\/surfaces|external|service\/stop|work-sessions|sessions)\b|\/(cancel|replace|run|capabilities)[`'"]/;
 
@@ -96,7 +96,7 @@ test('the 2-column monitor and 3-tab debug screen show threads, tools, request o
 
   const at = new Date().toISOString();
   const state = {
-    projects: [{ id: 'p0', name: 'AdeNext', path: '/projects/AdeNext' }],
+    projects: [{ id: 'p0', name: 'AdeBlue', path: '/projects/AdeBlue' }],
     seq: 9,
     artifacts: [],
     providers: [{ id: 'gpt', name: 'GPT', configured: true }],

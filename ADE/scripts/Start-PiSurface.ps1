@@ -12,6 +12,7 @@ param(
  [ValidateSet('right','down','tab')][string]$Layout = 'tab',
  [string]$Label,
  [string]$LaunchToken,
+ [ValidatePattern('^[a-zA-Z0-9_-]{1,64}$')][string]$CallerSurfaceId,
  [switch]$Focus,
  [switch]$Terminal,
  [switch]$GuardHost,
@@ -51,8 +52,54 @@ function Require-Compatible($health) {
  if (!$health.externalBridge) { throw 'ADE_SERVER_UPDATE_REQUIRED: the running ADE server predates Pi support. Stop the idle ADE server and start it again with start.cmd; existing sessions are preserved. No process was stopped.' }
 }
 function Quote-Argument([string]$value) { return '"' + ($value -replace '(\\*)"','$1$1\"' -replace '(\\+)$','$1$1') + '"' }
-function Focus-Surface($value) {
- if (!(Is-SurfaceAlive $value)) { return }
+function Select-TerminalTab([string[]]$prefixes) {
+ $valid = @($prefixes | Where-Object { $_ -and $_.Trim().Length -gt 0 })
+ if ($valid.Count -eq 0) { return [IntPtr]::Zero }
+ $ps = $null
+ $completed = $false
+ try {
+  $ps = [PowerShell]::Create()
+  [void]$ps.AddScript({
+   param($targets)
+   try {
+    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes -ErrorAction Stop
+    $root = [System.Windows.Automation.AutomationElement]::RootElement
+    $winCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ClassNameProperty, 'CASCADIA_HOSTING_WINDOW_CLASS')
+    $tabCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::TabItem)
+    $wins = $root.FindAll([System.Windows.Automation.TreeScope]::Children, $winCond)
+    foreach ($w in $wins) {
+     $tabs = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $tabCond)
+     foreach ($t in $tabs) {
+      $name = [string]$t.Current.Name
+      foreach ($prefix in $targets) {
+       if ($name -eq $prefix -or $name.StartsWith($prefix + ' ')) {
+        try {
+         $pattern = $t.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
+         $pattern.Select()
+        } catch {}
+        return [long]$w.Current.NativeWindowHandle
+       }
+      }
+     }
+    }
+   } catch {}
+   return [long]0
+  }).AddArgument($valid)
+  $async = $ps.BeginInvoke()
+  if ($async.AsyncWaitHandle.WaitOne(2500)) {
+   $completed = $true
+   $res = $ps.EndInvoke($async)
+   if ($res -and $res.Count -gt 0 -and [long]$res[0] -ne 0) { return [IntPtr][long]$res[0] }
+  } else {
+   try { [void]$ps.BeginStop($null, $null) } catch {}
+  }
+ } catch {} finally {
+  if ($completed -and $ps) { try { $ps.Dispose() } catch {} }
+ }
+ return [IntPtr]::Zero
+}
+function Initialize-WindowApi {
+ if ('AdePiWindow' -as [type]) { return }
  Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -63,6 +110,8 @@ public static class AdePiWindow {
  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
  [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr window, int command);
  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
+ [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+ [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr window);
  [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr window, System.Text.StringBuilder name, int count);
@@ -77,9 +126,39 @@ public static class AdePiWindow {
   return result;
  }
 }
-'@ -ErrorAction SilentlyContinue
- $window = [IntPtr]::Zero
- if ($value.windowHandle) { $window = [IntPtr][long]$value.windowHandle }
+'@
+}
+function Get-ForegroundSurfaceWindow {
+ Initialize-WindowApi
+ $handle=[AdePiWindow]::GetForegroundWindow()
+ $class=New-Object System.Text.StringBuilder 128; $title=New-Object System.Text.StringBuilder 512
+ [void][AdePiWindow]::GetClassName($handle,$class,128); [void][AdePiWindow]::GetWindowText($handle,$title,512)
+ return [pscustomobject]@{className=$class.ToString();title=$title.ToString()}
+}
+function Test-PiWindowTitle([string]$title,[string]$prefix) {
+ return ($title -ceq $prefix -or $title.StartsWith($prefix+' ',[StringComparison]::Ordinal))
+}
+# SW_RESTORE would take a maximized window back to its normal size, so it is only for minimized ones.
+# Windows may refuse the foreground and flash the taskbar button instead. Report what actually happened.
+function Show-SurfaceWindow($window) {
+ $command=if ([AdePiWindow]::IsIconic($window)) { 9 } else { 5 }
+ [void][AdePiWindow]::ShowWindowAsync($window,$command)
+ [void][AdePiWindow]::SetForegroundWindow($window)
+ for ($i=0; $i -lt 10; $i++) {
+  if ([AdePiWindow]::GetForegroundWindow() -eq $window) { return $true }
+  Start-Sleep -Milliseconds 50
+ }
+ return $false
+}
+# Returns whether the window ended up in front.
+function Focus-Surface($value) {
+ if (!(Is-SurfaceAlive $value)) { return $false }
+ Initialize-WindowApi
+ $tabPrefixes = @()
+ if ($value.windowTitlePrefix) { $tabPrefixes += [string]$value.windowTitlePrefix }
+ if ($value.id) { $tabPrefixes += ('ADE Pi - ' + [string]$value.id) }
+ $window = Select-TerminalTab $tabPrefixes
+ if ($window -eq [IntPtr]::Zero -and $value.windowHandle) { $window = [IntPtr][long]$value.windowHandle }
  if (($window -eq [IntPtr]::Zero -or ![AdePiWindow]::IsWindowVisible($window)) -and $value.windowTitlePrefix) { $window = [AdePiWindow]::VisiblePiWindow([string]$value.windowTitlePrefix) }
  if (($window -eq [IntPtr]::Zero -or ![AdePiWindow]::IsWindowVisible($window)) -and $value.windowName) {
   foreach ($peerPath in (Get-ChildItem -LiteralPath (Join-Path $Runtime 'pi-surfaces') -Filter '*.json')) {
@@ -99,18 +178,37 @@ public static class AdePiWindow {
   $attached=Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.CommandLine -match ('pi-console\.mjs"?\s+attach\s+'+$value.consoleId) } | Select-Object -First 1
   if ($attached) {
    $hidden=[AdePiWindow]::TerminalWindowOf([uint32]$attached.ParentProcessId)
-   if ($hidden -ne [IntPtr]::Zero) { [AdePiWindow]::ShowWindowAsync($hidden,5) | Out-Null; [AdePiWindow]::ShowWindowAsync($hidden,9) | Out-Null; [AdePiWindow]::SetForegroundWindow($hidden) | Out-Null; return }
+   if ($hidden -ne [IntPtr]::Zero) { return (Show-SurfaceWindow $hidden) }
   }
   $wt=Get-Command wt.exe -ErrorAction SilentlyContinue
   $viewer=@((Quote-Argument $Node),(Quote-Argument (Join-Path $AppRoot 'src/pi-console.mjs')),'attach',[string]$value.consoleId)
   if ($wt) { $where=if ($value.windowName){[string]$value.windowName}else{'new'}; Start-Process -FilePath $wt.Source -ArgumentList (@('-w',$where,'new-tab','--title','"ADE Pi"')+$viewer) -WindowStyle Normal }
   else { Start-Process -FilePath $Node -ArgumentList ($viewer[1..3]) -WindowStyle Normal }
-  return
+  for ($i=0; $i -lt 30; $i++) {
+   $front=Get-ForegroundSurfaceWindow
+   if ($value.windowTitlePrefix) { if (Test-PiWindowTitle $front.title ([string]$value.windowTitlePrefix)) { return $true } }
+   elseif ($front.className -eq 'CASCADIA_HOSTING_WINDOW_CLASS') { return $true }
+   Start-Sleep -Milliseconds 100
+  }
+  return $false
  }
  if ($window -eq [IntPtr]::Zero -or ![AdePiWindow]::IsWindowVisible($window)) { throw 'The live Pi window could not be located. Select its Windows Terminal window manually.' }
- if ($window -ne [IntPtr]::Zero) { [AdePiWindow]::ShowWindowAsync($window,9) | Out-Null; [AdePiWindow]::SetForegroundWindow($window) | Out-Null }
+ return (Show-SurfaceWindow $window)
 }
 
+# '-w 0' means the most recently used Terminal window. It is only the caller's window when the caller is alive and
+# its tab is in front. Returns why that could not be confirmed, or an empty string.
+function Get-CallerProblem {
+ if (!$CallerSurfaceId) { return 'caller-unspecified' }
+ $callerFile=if ($CallerSurfaceId -eq 'main') { Join-Path $Runtime 'pi-surface.json' } else { Join-Path (Join-Path $Runtime 'pi-surfaces') ($CallerSurfaceId+'.json') }
+ try { $caller=Get-Content -LiteralPath $callerFile -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json } catch { return 'caller-not-running' }
+ if (!(Is-SurfaceAlive $caller)) { return 'caller-not-running' }
+ if (!$caller.windowTitlePrefix) { return 'caller-title-unknown' }
+ $front=Get-ForegroundSurfaceWindow
+ if ($front.className -ne 'CASCADIA_HOSTING_WINDOW_CLASS') { return 'foreground-not-terminal' }
+ if (!(Test-PiWindowTitle $front.title ([string]$caller.windowTitlePrefix))) { return 'foreground-other-window' }
+ return ''
+}
 function Start-ManagedTerminal($terminalArguments) {
   $terminalArguments += @('-SurfaceId',(Quote-Argument $SurfaceId),'-Layout',$Layout)
   if ($Label) { $terminalArguments += @('-Label',(Quote-Argument $Label)) }
@@ -118,13 +216,19 @@ function Start-ManagedTerminal($terminalArguments) {
   $script:windowMutex = New-Object System.Threading.Mutex($false,('Local\ADEPiTerminalWindow-'+$runtimeHash))
   try { $script:windowOwned=$windowMutex.WaitOne(15000) } catch [System.Threading.AbandonedMutexException] { $script:windowOwned=$true }
   if (!$windowOwned) { throw 'Another managed terminal launch is still in progress.' }
-  $hasManagedPane = $false
-  foreach ($statePath in (Get-ChildItem -LiteralPath (Split-Path -Parent $surfaceFile) -Filter '*.json')) {
-   try { $other=Get-Content -LiteralPath $statePath.FullName -Raw -Encoding UTF8 | ConvertFrom-Json; if ($other.id -ne $SurfaceId -and (Is-SurfaceAlive $other)) { $hasManagedPane=$true; break } } catch { }
-  }
-  $paneArguments = @(if (!$hasManagedPane -or $Layout -eq 'tab') { @('new-tab') } elseif ($Layout -eq 'right') { @('split-pane','-V') } else { @('split-pane','-H') })
+  # Never send split-pane to a named window. When no window has that name, Terminal opens one with the default
+  # profile (an empty PowerShell) and splits that instead. new-tab opens only the requested command.
+  $problem=Get-CallerProblem
+  $target=if ($problem) { Quote-Argument $windowName } else { '0' }
+  $paneArguments=@(if ($problem -or $Layout -eq 'tab') { @('new-tab') } elseif ($Layout -eq 'right') { @('split-pane','-V') } else { @('split-pane','-H') })
+  $placement=if ($problem) { 'fallback-new-tab' } elseif ($Layout -eq 'tab') { 'tab-current' } else { 'split-current' }
+  # The new terminal copies these from the receipt when it takes over the state file, so they are written first.
+  $receipt=Read-Surface
+  $receipt | Add-Member -NotePropertyName placement -NotePropertyValue $placement -Force
+  $receipt | Add-Member -NotePropertyName placementReason -NotePropertyValue $problem -Force
+  Write-Surface $receipt
   $paneArguments += @('--title',(Quote-Argument ('ADE Pi - '+$SurfaceId)),(Quote-Argument (Join-Path $PSHOME 'powershell.exe'))) + $terminalArguments
-  return Start-Process -FilePath $wt.Source -ArgumentList (@('-w',(Quote-Argument $windowName))+$paneArguments) -WorkingDirectory $AppRoot -WindowStyle Normal -PassThru
+  return Start-Process -FilePath $wt.Source -ArgumentList (@('-w',$target)+$paneArguments) -WorkingDirectory $AppRoot -WindowStyle Normal -PassThru
 }
 
 if ($Terminal) {
@@ -139,7 +243,7 @@ if ($Terminal) {
  $owned = $false
  try {
   try { $owned = $ownerMutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $owned = $true }
-  if (!$owned) { Focus-Surface (Read-Surface); exit 0 }
+  if (!$owned) { [void](Focus-Surface (Read-Surface)); exit 0 }
   $Host.UI.RawUI.WindowTitle = if ($SurfaceId) { 'ADE Pi - '+$SurfaceId } else { 'ADE Pi' }
   Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class AdePiConsole { [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow(); }'
   $previousSurface=Read-Surface
@@ -152,6 +256,7 @@ if ($Terminal) {
   if ($SurfaceId) {
    $record.id=$SurfaceId; $record.layout=$Layout; $record.label=$Label; $record.windowName=$windowName
    $record.launchAttemptedAt=$previousSurface.launchAttemptedAt; $record.wtSession=$env:WT_SESSION; $record.createdAt=$previousSurface.createdAt; $record.launchToken=$previousSurface.launchToken
+   $record.placement=$previousSurface.placement; $record.placementReason=$previousSurface.placementReason
   }
   Write-Surface $record
   $hostArguments = @((Join-Path $AppRoot 'src\pi-cli.mjs'),'--server',$Server,'--runtime',$Runtime,'--surface-state',$surfaceFile)
@@ -189,7 +294,7 @@ try {
  if ($Focus) {
   $existing = Read-Surface
   if (!(Is-SurfaceAlive $existing)) { throw 'Surface is closed or launch is unconfirmed. No new terminal was started.' }
-  Focus-Surface $existing
+  $existing | Add-Member -NotePropertyName focused -NotePropertyValue ([bool](Focus-Surface $existing)) -Force
   $existing | ConvertTo-Json -Depth 8
   exit 0
  }
@@ -197,8 +302,8 @@ try {
  if ($Check) { if (!$health) { throw 'ADE server is not running.' }; Require-Compatible $health; @{ready=$true;server=$Server;surface=(Read-Surface)} | ConvertTo-Json -Depth 8; exit 0 }
  $existing = Read-Surface
  if (Is-SurfaceAlive $existing) {
-  if ($existing.status -eq 'error') { Focus-Surface $existing; throw $existing.error }
-  Focus-Surface $existing
+  if ($existing.status -eq 'error') { [void](Focus-Surface $existing); throw $existing.error }
+  $existing | Add-Member -NotePropertyName focused -NotePropertyValue ([bool](Focus-Surface $existing)) -Force
   $existing | ConvertTo-Json -Depth 8
   exit 0
  }

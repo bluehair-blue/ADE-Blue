@@ -25,7 +25,7 @@ const VIEWPORTS = [
 
 async function openRealMonitor(t) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ade-master-detail-')));
-  const projectDir = path.join(root, 'projects', 'AdeNext');
+  const projectDir = path.join(root, 'projects', 'AdeBlue');
   const runtime = path.join(root, 'runtime');
   fs.mkdirSync(projectDir, { recursive: true });
   fs.mkdirSync(runtime, { recursive: true });
@@ -223,7 +223,7 @@ test('completed instruction stays in place, artifact previews never get hijacked
   // 위젯 주소 계약 및 surface/follow 무시 검증
   await page.goto(`${app.url}/monitor.html?follow=off&surface=other-surface&project=${encodeURIComponent(project.id)}&session=${encodeURIComponent(convKey)}`);
   await page.waitForFunction(key => document.querySelector('.session-reader[open]')?.dataset.loadedKey === key, convKey);
-  assert.equal(await page.locator('#project-name').textContent(), 'AdeNext');
+  assert.equal(await page.locator('#project-name').textContent(), 'AdeBlue');
   // surface=other-surface가 붙어 있어도 모든 콘솔의 지시가 목록에 그대로 보인다(D3).
   assert.equal(await page.locator('.thread-item').count(), 2);
 

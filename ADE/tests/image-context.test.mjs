@@ -7,7 +7,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import crypto from 'node:crypto';
 import {createRequire} from 'node:module';
-import {formatDimensionNote} from '@earendil-works/pi-coding-agent';
+import {createReadTool,formatDimensionNote} from '@earendil-works/pi-coding-agent';
 import {DETAIL_LIMITS,IMAGE_GUIDE,IMAGE_LIMITS,compactImage,compactToolResult,createImageTools,limitImages,readImageInfo} from '../src/image-context.mjs';
 import {buildPrompt} from '../src/prompt.mjs';
 
@@ -53,6 +53,19 @@ test('큰 이미지는 긴 변 1568 이하의 JPEG가 되고, 세로로 긴 캡�
  const tall=compactImage(gradient(1280,5000),'image/png');
  assert.deepEqual([tall.width,tall.height],[768,3000]);
  assert.equal(compactImage(Buffer.from('not an image'),'image/png'),null);
+});
+
+test('경로 앞의 @는 Pi의 read처럼 이름의 일부로 보고, 그런 파일이 없을 때만 뗀다',async t=>{
+ const dir=tempDir(t);fs.mkdirSync(path.join(dir,'@refs'));fs.mkdirSync(path.join(dir,'refs'));
+ const literal=gradient(300,200),stripped=gradient(2400,2400,90);
+ fs.writeFileSync(path.join(dir,'@refs','a.png'),literal);fs.writeFileSync(path.join(dir,'refs','a.png'),stripped);fs.writeFileSync(path.join(dir,'refs','b.png'),stripped);
+ const read=await createReadTool(dir).execute('id',{path:'@refs/a.png'});
+ const result=compactToolResult({toolName:'read',input:{path:'@refs/a.png'},content:read.content},{cwd:dir});
+ assert.equal(result.content.find(block=>block.type==='image').data,literal.toString('base64'),'Pi가 읽은 그 파일이 실린다');
+ assert.ok(result.content.some(block=>block.type==='text'&&block.text.includes(path.join(dir,'@refs','a.png'))));
+ const info=async given=>JSON.parse((await createImageTools({cwd:dir})[0].execute('id',{path:given})).content[0].text);
+ assert.equal((await info('@refs/a.png')).width,300);
+ assert.equal((await info('@refs/b.png')).path,path.join(dir,'refs','b.png'));
 });
 
 test('압축이 잘 안 되는 이미지도 크기를 줄여 장당 한도 안에 넣는다',()=>{

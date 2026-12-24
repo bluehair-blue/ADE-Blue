@@ -160,6 +160,28 @@ const stamp=value=>{const at=Date.parse(value);return Number.isFinite(at)?at:0;}
 const textOf=m=>typeof m.content==='string'?m.content:(Array.isArray(m.content)?m.content:[]).filter(p=>p?.type==='text').map(p=>p.text).join('\n');
 const UNTITLED='제목 없는 세션';
 const PI_CHECK_INTERVAL_MS=1500;
+const PI_PREFIX_RE=/^[a-f0-9][a-f0-9-]{7,35}$/i;
+const PI_UUID_PREFIX8_RE=/^[a-f0-9]{8}-/i;
+
+function damerauLevenshtein(a,b,maxDist=3){
+ const m=a.length,n=b.length;
+ if(Math.abs(m-n)>maxDist)return maxDist+1;
+ if(a===b)return 0;
+ let prev2=new Array(n+1),prev1=new Array(n+1),curr=new Array(n+1);
+ for(let j=0;j<=n;j++)prev1[j]=j;
+ for(let i=1;i<=m;i++){
+  curr[0]=i;let rowMin=curr[0];const ai=a.charCodeAt(i-1);
+  for(let j=1;j<=n;j++){
+   const bj=b.charCodeAt(j-1),cost=ai===bj?0:1;
+   let val=Math.min(prev1[j]+1,curr[j-1]+1,prev1[j-1]+cost);
+   if(i>1&&j>1&&ai===b.charCodeAt(j-2)&&a.charCodeAt(i-2)===bj)val=Math.min(val,prev2[j-2]+1);
+   curr[j]=val;if(val<rowMin)rowMin=val;
+  }
+  if(rowMin>maxDist)return maxDist+1;
+  const tmp=prev2;prev2=prev1;prev1=curr;curr=tmp;
+ }
+ return prev1[n];
+}
 
 /** 저장된 대화(Pi·ADE 워커의 JSONL)와 지시 목록. 파일 경로는 등록할 때 저장소에 적고, 조회 때는 그 파일만 확인한다. */
 export function conversationLibrary(runtime,db,{onCopyMark}={}){
@@ -586,6 +608,42 @@ export function conversationLibrary(runtime,db,{onCopyMark}={}){
     }
     return null;
    };
+   const resolveByPrefixOrTypo=()=>{
+    if(!preferNative)return null;
+    const clean=id.trim();
+    if(clean.length<8)return null;
+    const lower=clean.toLowerCase();
+    const validRows=[];
+    for(const raw of db.conversations({store:'pi'})){
+     if(!raw?.native_session_id)continue;
+     const conv=refreshOneConversation(raw,workers);
+     const project=isValidPiRow(conv,withMains);
+     if(!project)continue;
+     if(projectId&&project.id!==projectId)continue;
+     validRows.push({conv,project,sidLower:String(conv.native_session_id).toLowerCase()});
+    }
+    if(!validRows.length)return null;
+    if(PI_PREFIX_RE.test(clean)){
+     const prefixMatches=validRows.filter(c=>c.sidLower.startsWith(lower));
+     if(prefixMatches.length===1)return formatConv(prefixMatches[0].conv,prefixMatches[0].project);
+     if(prefixMatches.length>1){
+      if(!projectId&&new Set(prefixMatches.map(c=>c.project.id)).size>1)throw Object.assign(Error('같은 세션 ID가 여러 프로젝트에 있습니다. 프로젝트를 함께 지정하세요.'),{status:409});
+      return null;
+     }
+    }
+    if(clean.length>=16&&PI_UUID_PREFIX8_RE.test(clean)){
+     const prefix8=lower.slice(0,8);
+     const scored=validRows
+      .filter(c=>c.sidLower.startsWith(prefix8))
+      .map(c=>({...c,dist:damerauLevenshtein(lower,c.sidLower,3)}))
+      .filter(c=>c.dist<=3)
+      .sort((a,b)=>a.dist-b.dist);
+     if(scored.length===1||(scored.length>1&&scored[0].dist<scored[1].dist)){
+      return formatConv(scored[0].conv,scored[0].project);
+     }
+    }
+    return null;
+   };
    if(!walked)scan(projects,workers,{store:'pi',checkFiles:false});
    else{const known=new Map();syncPending(workers,known);}
    const preferNative=!id.startsWith('run:')&&!id.startsWith('task:');
@@ -613,7 +671,7 @@ export function conversationLibrary(runtime,db,{onCopyMark}={}){
     const hit=resolveByNative();
     if(hit)return hit;
    }
-   return null;
+   return resolveByPrefixOrTypo();
   },
   resumeCatalog({projects,workers}){
    const items=scan(projects,workers,{store:'pi',checkFiles:true});

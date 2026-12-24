@@ -1,6 +1,6 @@
 function Enter-PriorityLock([string]$Directory) {
     $key=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes([IO.Path]::GetFullPath($Directory).ToLowerInvariant())))
-    $lock=[Threading.Mutex]::new($false, ('Local\AdeNext-'+$key.Substring(0,24)))
+    $lock=[Threading.Mutex]::new($false, ('Local\AdeBlue-'+$key.Substring(0,24)))
     try { $acquired=$lock.WaitOne(15000) } catch [Threading.AbandonedMutexException] { $acquired=$true }
     if (-not $acquired) { $lock.Dispose(); throw 'Priority update is busy' }
     return $lock
